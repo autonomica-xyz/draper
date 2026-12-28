@@ -139,6 +139,7 @@ def _build_test_review_app(dashboard_instance):
                 ReviewAction.SCHEDULE,
                 feedback=body.feedback or "Approved and scheduled via API",
                 scheduled_date=body.scheduled_date,
+                use_next_slot=True,
             )
         except ReviewTransitionError as e:
             return {
@@ -447,13 +448,27 @@ class TestApproveWithoutPublish:
         assert body["scheduling"]["skipped"] == "publish=false"
         pub_mock.assert_not_called()
 
-    def test_api_approve_default_publishes(self, dashboard, review_client):
-        """POST /api/content/{id}/approve with default body (publish defaults to
-        true) MUST attempt to schedule via publishing_service.
+    def test_api_approve_default_does_not_publish(self, dashboard, review_client):
+        """POST /api/content/{id}/approve with default body approves only.
 
-        The publishing call will fail (no provider configured in test), so
-        the response scheduling.scheduled will be False, but the mock must
-        have been called once."""
+        Scheduling requires an explicit publish=true."""
+        review_id = _seed_pending_review(dashboard)
+
+        pub_mock = MagicMock()
+        dashboard.publishing_service.publish_record = pub_mock
+
+        resp = review_client.post(
+            f"/api/content/{review_id}/approve",
+            json={"feedback": "ok"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["success"] is True
+        assert body["scheduling"]["scheduled"] is False
+        pub_mock.assert_not_called()
+
+    def test_api_approve_explicit_publish_schedules(self, dashboard, review_client):
+        """POST with publish=true and use_next_slot=true schedules."""
         review_id = _seed_pending_review(dashboard)
 
         from integrations.publishing_provider import PublishResult
@@ -472,7 +487,7 @@ class TestApproveWithoutPublish:
 
         resp = review_client.post(
             f"/api/content/{review_id}/approve",
-            json={"feedback": "ok"},
+            json={"feedback": "ok", "publish": True, "use_next_slot": True},
         )
         assert resp.status_code == 200
         body = resp.json()

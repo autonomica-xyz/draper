@@ -20,6 +20,7 @@ from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -168,7 +169,8 @@ Description of this core value and how it manifests in content.
 
 @router.get("/api/projects")
 async def list_projects(request: Request):
-    projects = _visible_projects(request)
+    # get_projects() reads SQLite -- run off the event loop.
+    projects = await run_in_threadpool(_visible_projects, request)
     return {
         "projects": [
             {
@@ -192,7 +194,9 @@ async def create_project(request: Request, pm: Any = Depends(get_project_manager
         return {"success": False, "error": "Project name is required"}
 
     try:
-        project = pm.create_project(name=name, description=description)
+        project = await run_in_threadpool(
+            pm.create_project, name=name, description=description
+        )
         return {
             "success": True,
             "project": {
@@ -214,7 +218,7 @@ async def delete_project(
     pm: Any = Depends(get_project_manager),
 ):
     try:
-        success = pm.delete_project(project_id, confirm=True)
+        success = await run_in_threadpool(pm.delete_project, project_id, confirm=True)
         if success:
             return {"success": True}
         else:
@@ -231,7 +235,7 @@ async def list_project_access_tokens(
     store: Any = Depends(get_store),
 ):
     _require_project_access(request, project_id, "owner")
-    tokens = store.list_access_tokens(project_id=project_id)
+    tokens = await run_in_threadpool(store.list_access_tokens, project_id=project_id)
     return {
         "success": True,
         "tokens": [
@@ -253,13 +257,16 @@ async def create_project_access_token(
         body = await request.json()
     except Exception:
         body = {}
-    from services.access_control import normalize_role
+    from services.access_control import normalize_mcp_scope, normalize_role
 
     role = normalize_role(body.get("role", "viewer"))
-    token_record = store.create_access_token(
+    mcp_scope = normalize_mcp_scope(body.get("mcp_scope", "full"))
+    token_record = await run_in_threadpool(
+        store.create_access_token,
         label=(body.get("label") or f"{project_id} {role} token").strip(),
         project_roles={project_id: role},
         mcp_enabled=bool(body.get("mcp_enabled", False)),
+        mcp_scope=mcp_scope,
         expires_at=body.get("expires_at"),
     )
     return {"success": True, "token": token_record}
@@ -273,12 +280,12 @@ async def revoke_project_access_token(
     store: Any = Depends(get_store),
 ):
     _require_project_access(request, project_id, "owner")
-    token = store.get_access_token(token_id)
+    token = await run_in_threadpool(store.get_access_token, token_id)
     if not token or project_id not in (token.get("project_roles") or {}):
         return JSONResponse(
             status_code=404, content={"success": False, "error": "Token not found"}
         )
-    return {"success": store.revoke_access_token(token_id)}
+    return {"success": await run_in_threadpool(store.revoke_access_token, token_id)}
 
 
 @router.get("/api/projects/{project_id}/mcp-config")
@@ -290,7 +297,7 @@ async def get_project_mcp_config(
     _require_project_access(request, project_id, "owner")
     return {
         "success": True,
-        "config": store.get_project_mcp_config(project_id),
+        "config": await run_in_threadpool(store.get_project_mcp_config, project_id),
     }
 
 
@@ -310,7 +317,8 @@ async def save_project_mcp_config(
     from services.access_control import ROLE_ORDER, normalize_role
 
     max_role = normalize_role(body.get("max_role", "viewer"))
-    config = store.set_project_mcp_config(
+    config = await run_in_threadpool(
+        store.set_project_mcp_config,
         project_id,
         {
             "enabled": bool(body.get("enabled", False)),
@@ -326,20 +334,26 @@ async def get_content_plan(
     project_id: str,
     pm: Any = Depends(get_project_manager),
 ):
-    project_data_dir = pm.get_project_data_dir(project_id)
-    content_plan_file = project_data_dir / "content_plan.md"
+    def _load_plan():
+        project_data_dir = pm.get_project_data_dir(project_id)
+        content_plan_file = project_data_dir / "content_plan.md"
 
-    content = pm.get_content_plan(project_id)
-    if not content and not content_plan_file.exists():
-        return {"content": "", "last_updated": None}
+        content = pm.get_content_plan(project_id)
+        if not content and not content_plan_file.exists():
+            return {"content": "", "last_updated": None}
 
-    last_updated = (
-        datetime.fromtimestamp(content_plan_file.stat().st_mtime, tz=timezone.utc).isoformat()
-        if content_plan_file.exists()
-        else None
-    )
+        last_updated = (
+            datetime.fromtimestamp(
+                content_plan_file.stat().st_mtime, tz=timezone.utc
+            ).isoformat()
+            if content_plan_file.exists()
+            else None
+        )
 
-    return {"content": content, "last_updated": last_updated}
+        return {"content": content, "last_updated": last_updated}
+
+    # SQLite + file-stat reads run off the event loop.
+    return await run_in_threadpool(_load_plan)
 
 
 @router.post("/api/projects/{project_id}/content-plan")
@@ -356,14 +370,17 @@ async def save_content_plan(
         return {"success": False, "error": "Invalid JSON body"}
     content = body.content
 
-    project_data_dir = pm.get_project_data_dir(project_id)
-    project_data_dir.mkdir(parents=True, exist_ok=True)
-    content_plan_file = project_data_dir / "content_plan.md"
+    def _save_plan():
+        project_data_dir = pm.get_project_data_dir(project_id)
+        project_data_dir.mkdir(parents=True, exist_ok=True)
+        content_plan_file = project_data_dir / "content_plan.md"
 
-    pm.save_content_plan(project_id, content)
-    from data.atomic_io import atomic_write_text
+        pm.save_content_plan(project_id, content)
+        from data.atomic_io import atomic_write_text
 
-    atomic_write_text(content_plan_file, content)
+        atomic_write_text(content_plan_file, content)
+
+    await run_in_threadpool(_save_plan)
 
     return {"success": True, "last_updated": datetime.now(timezone.utc).isoformat()}
 
@@ -375,11 +392,14 @@ async def download_content_plan(
 ):
     from fastapi.responses import FileResponse, PlainTextResponse
 
-    project_data_dir = pm.get_project_data_dir(project_id)
-    content_plan_file = project_data_dir / "content_plan.md"
+    def _resolve_plan_file():
+        project_data_dir = pm.get_project_data_dir(project_id)
+        return project_data_dir / "content_plan.md"
+
+    content_plan_file = await run_in_threadpool(_resolve_plan_file)
 
     if not content_plan_file.exists():
-        content = pm.get_content_plan(project_id)
+        content = await run_in_threadpool(pm.get_content_plan, project_id)
         if not content:
             return {"error": "No content plan found"}
         return PlainTextResponse(
@@ -429,14 +449,17 @@ async def upload_content_plan(
     except ValidationError as e:
         return {"success": False, "error": validation_error_message(e)}
 
-    project_data_dir = pm.get_project_data_dir(project_id)
-    project_data_dir.mkdir(parents=True, exist_ok=True)
-    content_plan_file = project_data_dir / "content_plan.md"
+    def _save_plan():
+        project_data_dir = pm.get_project_data_dir(project_id)
+        project_data_dir.mkdir(parents=True, exist_ok=True)
+        content_plan_file = project_data_dir / "content_plan.md"
 
-    pm.save_content_plan(project_id, body.content)
-    from data.atomic_io import atomic_write_text
+        pm.save_content_plan(project_id, body.content)
+        from data.atomic_io import atomic_write_text
 
-    atomic_write_text(content_plan_file, body.content)
+        atomic_write_text(content_plan_file, body.content)
+
+    await run_in_threadpool(_save_plan)
 
     return {"success": True, "last_updated": datetime.now(timezone.utc).isoformat()}
 
@@ -446,25 +469,30 @@ async def get_brand_voice(
     project_id: str,
     pm: Any = Depends(get_project_manager),
 ):
-    project_data_dir = pm.get_project_data_dir(project_id)
-    brand_voice_file = project_data_dir / "brand_voice.md"
-    stored_content = pm.get_brand_voice(project_id)
+    def _load_brand_voice():
+        project_data_dir = pm.get_project_data_dir(project_id)
+        brand_voice_file = project_data_dir / "brand_voice.md"
+        stored_content = pm.get_brand_voice(project_id)
 
-    if not stored_content and not brand_voice_file.exists():
-        return {
-            "content": DEFAULT_BRAND_VOICE_TEMPLATE.strip(),
-            "last_updated": None,
-            "is_default": True,
-        }
+        if not stored_content and not brand_voice_file.exists():
+            return {
+                "content": DEFAULT_BRAND_VOICE_TEMPLATE.strip(),
+                "last_updated": None,
+                "is_default": True,
+            }
 
-    content = stored_content or brand_voice_file.read_text()
-    last_updated = (
-        datetime.fromtimestamp(brand_voice_file.stat().st_mtime, tz=timezone.utc).isoformat()
-        if brand_voice_file.exists()
-        else None
-    )
+        content = stored_content or brand_voice_file.read_text()
+        last_updated = (
+            datetime.fromtimestamp(
+                brand_voice_file.stat().st_mtime, tz=timezone.utc
+            ).isoformat()
+            if brand_voice_file.exists()
+            else None
+        )
 
-    return {"content": content, "last_updated": last_updated, "is_default": False}
+        return {"content": content, "last_updated": last_updated, "is_default": False}
+
+    return await run_in_threadpool(_load_brand_voice)
 
 
 @router.post("/api/projects/{project_id}/brand-voice")
@@ -476,14 +504,17 @@ async def save_brand_voice(
     data = await request.json()
     content = data.get("content", "")
 
-    project_data_dir = pm.get_project_data_dir(project_id)
-    project_data_dir.mkdir(parents=True, exist_ok=True)
-    brand_voice_file = project_data_dir / "brand_voice.md"
+    def _save_voice():
+        project_data_dir = pm.get_project_data_dir(project_id)
+        project_data_dir.mkdir(parents=True, exist_ok=True)
+        brand_voice_file = project_data_dir / "brand_voice.md"
 
-    pm.save_brand_voice(project_id, content)
-    from data.atomic_io import atomic_write_text
+        pm.save_brand_voice(project_id, content)
+        from data.atomic_io import atomic_write_text
 
-    atomic_write_text(brand_voice_file, content)
+        atomic_write_text(brand_voice_file, content)
+
+    await run_in_threadpool(_save_voice)
 
     return {"success": True, "last_updated": datetime.now(timezone.utc).isoformat()}
 
@@ -493,25 +524,35 @@ async def get_social_profiles(
     project_id: str,
     container: Any = Depends(get_container),
 ):
-    project = container.project_manager.get_project(project_id)
+    project = await run_in_threadpool(
+        container.project_manager.get_project, project_id
+    )
     if not project:
         return {"error": "Project not found"}
 
-    api_key = container.secret_service.get_api_key(project_id, "typefully")
+    api_key = await run_in_threadpool(
+        container.secret_service.get_api_key, project_id, "typefully"
+    )
     if not api_key:
         return {"profiles": [], "error": "Typefully API key is not configured"}
 
-    try:
+    def _fetch_accounts():
         from integrations.typefully import TypefullySyncClient
 
         with TypefullySyncClient(api_key=api_key) as client:
-            typefully_accounts = client.get_social_accounts()
+            return client.get_social_accounts()
+
+    try:
+        # TypefullySyncClient is sync network I/O -- run off the event loop.
+        typefully_accounts = await run_in_threadpool(_fetch_accounts)
     except Exception as e:
         print(f"Error fetching Typefully accounts: {e}")
         return {"profiles": [], "error": "Failed to fetch Typefully accounts"}
 
     enabled_account_ids = set()
-    settings_data = container.project_manager.get_project_settings(project_id)
+    settings_data = await run_in_threadpool(
+        container.project_manager.get_project_settings, project_id
+    )
     from data.models import ProjectSettings
 
     settings = ProjectSettings.from_dict(settings_data)
@@ -552,7 +593,7 @@ async def toggle_social_profile(
     if not account_id:
         return {"error": "account_id required"}
 
-    settings_data = pm.get_project_settings(project_id)
+    settings_data = await run_in_threadpool(pm.get_project_settings, project_id)
 
     from data.models import ProjectSettings, SocialProfile
 
@@ -576,7 +617,9 @@ async def toggle_social_profile(
             )
         )
 
-    pm.save_project_settings(project_id, settings.to_dict())
+    await run_in_threadpool(
+        pm.save_project_settings, project_id, {**(settings_data or {}), **settings.to_dict()}
+    )
 
     return {"success": True}
 
@@ -586,7 +629,7 @@ async def get_posting_strategy(
     project_id: str,
     pm: Any = Depends(get_project_manager),
 ):
-    settings_data = pm.get_project_settings(project_id)
+    settings_data = await run_in_threadpool(pm.get_project_settings, project_id)
     if settings_data:
         from data.models import ProjectSettings
 
@@ -609,7 +652,7 @@ async def save_posting_strategy(
 ):
     data = await request.json()
 
-    settings_data = pm.get_project_settings(project_id)
+    settings_data = await run_in_threadpool(pm.get_project_settings, project_id)
 
     from data.models import PostingStrategy, ProjectSettings
 
@@ -623,7 +666,9 @@ async def save_posting_strategy(
             k: PostingStrategy.from_dict(v) for k, v in data["overrides"].items()
         }
 
-    pm.save_project_settings(project_id, settings.to_dict())
+    await run_in_threadpool(
+        pm.save_project_settings, project_id, {**(settings_data or {}), **settings.to_dict()}
+    )
 
     return {"success": True}
 
@@ -636,7 +681,7 @@ async def get_provider_mapping(
     try:
         return {
             "success": True,
-            "mapping": pm.get_provider_mapping(project_id),
+            "mapping": await run_in_threadpool(pm.get_provider_mapping, project_id),
         }
     except Exception as e:
         print(f"Provider mapping load failed for {project_id}: {e}")
@@ -656,6 +701,6 @@ async def save_provider_mapping(
     except Exception:
         return {"success": False, "error": "Invalid JSON body"}
 
-    pm.save_provider_mapping(project_id, body.root)
+    await run_in_threadpool(pm.save_provider_mapping, project_id, body.root)
 
     return {"success": True}

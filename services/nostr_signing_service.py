@@ -38,6 +38,10 @@ MAX_PUBLISH_ATTEMPTS = 3
 class NostrSigningError(ValueError):
     """Raised for invalid signing/publishing transitions."""
 
+    def __init__(self, message: str, code: Optional[str] = None):
+        super().__init__(message)
+        self.code = code
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -174,6 +178,13 @@ class NostrSigningService:
         The unsigned events are exactly what will be signed -- no content is
         re-derived at signing or publishing time.
         """
+        status = str(review_record.get("status") or "").lower()
+        if status == "quarantined" or review_record.get("quarantined"):
+            raise NostrSigningError(
+                "Quarantined drafts cannot be signed or published; unquarantine first",
+                code="QUARANTINED",
+            )
+
         post_data = review_record.get("post_data", {})
         project_id = review_record.get("project_id") or post_data.get("project_id")
         review_id = review_record.get("review_id")

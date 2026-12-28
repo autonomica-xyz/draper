@@ -10,6 +10,8 @@ from typing import Any, Dict, List, Optional
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
+from analytics.typefully_analytics import _numeric
+
 
 def _read_analytics(store: Any, file_path: Path, default: Any) -> Any:
     """SQLite-first analytics reader with deprecated JSON file fallback."""
@@ -45,7 +47,8 @@ class AnalyticsOptimizer:
         analytics_data: Dict,
         preference_data: Dict,
         data_dir: str = None,
-        store: Any = None
+        store: Any = None,
+        project_id: str = None,
     ):
         """Initialize the optimizer with analytics and preference data
 
@@ -62,6 +65,8 @@ class AnalyticsOptimizer:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.store = store
+        self.project_id = project_id
+        self._project_manager = None
 
         # File for storing recommendations
         self.recommendations_file = self.data_dir / "content_recommendations.json"
@@ -91,11 +96,13 @@ class AnalyticsOptimizer:
             "hooks_to_use": [],
             "optimal_posting_times": [],
             "topics_to_explore": [],
-            "platforms_to_focus": []
+            "platforms_to_focus": [],
+            "ranking_basis": "social",
         }
 
         # Check if we have enough data for meaningful analysis
-        if not self._has_sufficient_data():
+        funnel_preview = self._funnel_summary()
+        if not self._has_sufficient_data() and not funnel_preview.get("has_funnel_data"):
             recommendations["data_quality"]["status"] = "insufficient"
             recommendations["data_quality"]["message"] = (
                 f"Need at least {self.min_posts_for_analysis} posts for analysis. "
@@ -103,6 +110,10 @@ class AnalyticsOptimizer:
                 "Using default recommendations."
             )
             return self._get_default_recommendations(recommendations)
+
+        funnel = self._funnel_summary()
+        recommendations["funnel"] = funnel
+        recommendations["ranking_basis"] = "funnel" if self._funnel_drove_ranking() else "social"
 
         # Analyze pillar performance
         pillar_recommendations = self._analyze_pillar_performance()
@@ -149,9 +160,7 @@ class AnalyticsOptimizer:
         count = 0
 
         # Count from Typefully (Twitter)
-        typefully_data = _read_analytics(
-            self.store, self.data_dir / "typefully_metrics.json", default={}
-        )
+        typefully_data = self._typefully_posts()
         count += len(typefully_data)
 
         # Count from late.dev (LinkedIn) - placeholder for future
@@ -163,12 +172,10 @@ class AnalyticsOptimizer:
         """Count posts that have meaningful metrics"""
         count = 0
 
-        typefully_data = _read_analytics(
-            self.store, self.data_dir / "typefully_metrics.json", default={}
-        )
+        typefully_data = self._typefully_posts()
         for post_id, post in typefully_data.items():
             metrics = post.get("metrics", {})
-            if metrics.get("impressions", 0) > 0:
+            if _numeric(metrics.get("impressions")) > 0:
                 count += 1
 
         return count
@@ -201,18 +208,116 @@ class AnalyticsOptimizer:
         else:
             return "stale"
 
+    def _social_set_ids_for_project(self) -> List[str]:
+        if not self.project_id:
+            return []
+        try:
+            from services.project_service import ProjectService
+            from services.reply_metrics import social_set_ids_for_project
+
+            if self._project_manager is None:
+                self._project_manager = ProjectService(data_dir=str(self.data_dir))
+            return [
+                str(item)
+                for item in social_set_ids_for_project(self._project_manager, self.project_id)
+            ]
+        except Exception:
+            return []
+
+    def _typefully_posts(self) -> Dict:
+        """Load Typefully posts, scoped to ``project_id`` when one is set."""
+        typefully_data = _read_analytics(
+            self.store, self.data_dir / "typefully_metrics.json", default={}
+        )
+        if not isinstance(typefully_data, dict):
+            return {}
+        if not self.project_id:
+            return typefully_data
+        set_ids = set(self._social_set_ids_for_project())
+        if not set_ids:
+            return {}
+        scoped = {}
+        for post_id, post in typefully_data.items():
+            if not isinstance(post, dict):
+                continue
+            post_project = str(post.get("project_id") or "")
+            post_set = str(post.get("social_set_id") or "")
+            if post_project == str(self.project_id) or post_set in set_ids:
+                scoped[post_id] = post
+        return scoped
+
+    def _funnel_summary(self) -> Dict:
+        if self.store is None or not self.project_id:
+            return {"has_funnel_data": False}
+        try:
+            from analytics.funnel_attribution import FunnelAttributionStore
+
+            return FunnelAttributionStore(self.store).funnel_summary(self.project_id)
+        except Exception:
+            return {"has_funnel_data": False}
+
+    def _funnel_pillar_scores(self) -> Dict[str, float]:
+        summary = self._funnel_summary()
+        if not summary.get("has_funnel_data"):
+            return {}
+        scores: Dict[str, float] = {}
+        by_pillar = (summary.get("conversions") or {}).get("by_pillar") or {}
+        for pillar, stats in by_pillar.items():
+            scores[str(pillar)] = (
+                float(stats.get("revenue") or 0) * 10.0
+                + float(stats.get("events") or 0) * 3.0
+                + float(stats.get("qualified_visits") or 0)
+            )
+        return scores
+
+    def _funnel_drove_ranking(self) -> bool:
+        return bool(self._funnel_pillar_scores() or self._funnel_hook_scores())
+
+    def _funnel_hook_scores(self) -> Dict[str, float]:
+        summary = self._funnel_summary()
+        by_review = ((summary.get("conversions") or {}).get("by_review") or {})
+        if not by_review:
+            return {}
+        review_hooks: Dict[str, str] = {}
+        typefully_data = self._typefully_posts()
+        for post in (typefully_data or {}).values():
+            review_id = str(post.get("review_id") or "")
+            hook = str(post.get("hook_type") or "")
+            if review_id and hook:
+                review_hooks[review_id] = hook
+        if self.store is not None and self.project_id:
+            try:
+                for record in self.store.list_review_records(project_id=self.project_id) or []:
+                    review_id = str(record.get("review_id") or "")
+                    hook = str((record.get("post_data") or {}).get("hook_type") or "")
+                    if review_id and hook:
+                        review_hooks.setdefault(review_id, hook)
+            except Exception:
+                pass
+        scores: Dict[str, float] = {}
+        for review_id, stats in by_review.items():
+            hook = str(stats.get("hook_type") or review_hooks.get(str(review_id)) or "")
+            if not hook:
+                continue
+            scores[hook] = scores.get(hook, 0.0) + (
+                float(stats.get("revenue") or 0) * 10.0
+                + float(stats.get("events") or 0) * 3.0
+                + float(stats.get("qualified_visits") or 0)
+            )
+        return scores
+
     def _analyze_pillar_performance(self) -> Dict:
         """Analyze which content pillars perform best
 
         Returns:
             Dict with 'increase' and 'decrease' lists of recommendations
         """
+        funnel_scores = self._funnel_pillar_scores()
+        use_funnel = bool(funnel_scores)
         pillar_stats = {}
 
         # Load analytics data
-        typefully_data = _read_analytics(
-            self.store, self.data_dir / "typefully_metrics.json", default={}
-        )
+        typefully_data = self._typefully_posts()
 
         # Aggregate stats by pillar
         for post_id, post in typefully_data.items():
@@ -229,42 +334,71 @@ class AnalyticsOptimizer:
                 }
 
             pillar_stats[pillar]["total_posts"] += 1
-            pillar_stats[pillar]["total_engagement"] += calculated.get("engagement_rate", 0)
-            pillar_stats[pillar]["total_impressions"] += metrics.get("impressions", 0)
+            pillar_stats[pillar]["total_engagement"] += _numeric(
+                calculated.get("engagement_rate")
+            )
+            pillar_stats[pillar]["total_impressions"] += _numeric(metrics.get("impressions"))
+
+        if use_funnel:
+            for pillar in funnel_scores:
+                pillar_stats.setdefault(
+                    pillar,
+                    {
+                        "total_posts": 0,
+                        "approved": 0,
+                        "total_engagement": 0,
+                        "total_impressions": 0,
+                    },
+                )
 
         # Calculate success rates and generate recommendations
         increase = []
         decrease = []
 
         for pillar, stats in pillar_stats.items():
-            if stats["total_posts"] == 0:
+            if stats["total_posts"] == 0 and not (use_funnel and pillar in funnel_scores):
                 continue
 
-            avg_engagement = round(
-                stats["total_engagement"] / stats["total_posts"], 2
+            avg_engagement = (
+                round(stats["total_engagement"] / stats["total_posts"], 2)
+                if stats["total_posts"]
+                else 0.0
             )
-            success_rate = min(100, round(avg_engagement * 10, 1))  # Normalize to 0-100
+            funnel_score = float(funnel_scores.get(pillar) or 0) if use_funnel else 0.0
+            rank_score = funnel_score if use_funnel else avg_engagement
+            success_rate = min(100, round((rank_score if use_funnel else avg_engagement) * 10, 1))
 
-            if success_rate > 50:  # High performers
+            if (use_funnel and funnel_score > 0) or (not use_funnel and success_rate > 50):
                 increase.append({
                     "pillar": pillar,
-                    "reason": f"High success rate ({success_rate}%)",
-                    "suggested_weight": min(1.0, success_rate / 100),
+                    "reason": (
+                        f"Funnel score {funnel_score}"
+                        if use_funnel
+                        else f"High success rate ({success_rate}%)"
+                    ),
+                    "suggested_weight": min(1.0, (success_rate / 100) if not use_funnel else min(1.0, funnel_score / 10 or 0.5)),
                     "avg_engagement": avg_engagement,
+                    "funnel_score": funnel_score,
                     "sample_size": stats["total_posts"]
                 })
-            elif success_rate < 20:  # Low performers
+            elif (use_funnel and funnel_score <= 0) or (not use_funnel and success_rate < 20):
                 decrease.append({
                     "pillar": pillar,
-                    "reason": f"Low success rate ({success_rate}%)",
+                    "reason": (
+                        "No qualified funnel progression"
+                        if use_funnel
+                        else f"Low success rate ({success_rate}%)"
+                    ),
                     "suggested_weight": 0.2,
                     "avg_engagement": avg_engagement,
+                    "funnel_score": funnel_score,
                     "sample_size": stats["total_posts"]
                 })
 
         # Sort by performance
-        increase.sort(key=lambda x: x["avg_engagement"], reverse=True)
-        decrease.sort(key=lambda x: x["avg_engagement"])
+        sort_key = "funnel_score" if use_funnel else "avg_engagement"
+        increase.sort(key=lambda x: x[sort_key], reverse=True)
+        decrease.sort(key=lambda x: x[sort_key])
 
         return {"increase": increase, "decrease": decrease}
 
@@ -277,9 +411,7 @@ class AnalyticsOptimizer:
         hook_stats = {}
 
         # Load analytics data
-        typefully_data = _read_analytics(
-            self.store, self.data_dir / "typefully_metrics.json", default={}
-        )
+        typefully_data = self._typefully_posts()
 
         # Aggregate stats by hook type
         for post_id, post in typefully_data.items():
@@ -293,7 +425,9 @@ class AnalyticsOptimizer:
                 }
 
             hook_stats[hook]["total_posts"] += 1
-            hook_stats[hook]["total_engagement"] += calculated.get("engagement_rate", 0)
+            hook_stats[hook]["total_engagement"] += _numeric(
+                calculated.get("engagement_rate")
+            )
 
         # Calculate averages and generate recommendations
         recommendations = []
@@ -305,19 +439,41 @@ class AnalyticsOptimizer:
             avg_engagement = round(
                 stats["total_engagement"] / stats["total_posts"], 2
             )
+            hook_funnel = self._funnel_hook_scores()
+            use_funnel = bool(hook_funnel)
+            rank_score = avg_engagement
+            if use_funnel:
+                rank_score = float(hook_funnel.get(hook) or 0.0)
 
-            frequency = "high" if avg_engagement > 5 else "medium" if avg_engagement > 2 else "low"
+            frequency = "high" if rank_score > 5 else "medium" if rank_score > 2 else "low"
 
             recommendations.append({
                 "hook_type": hook,
                 "avg_engagement": avg_engagement,
+                "rank_score": rank_score,
                 "sample_size": stats["total_posts"],
-                "reason": f"Avg engagement {avg_engagement}%",
+                "reason": (
+                    f"Funnel-qualified rank {rank_score}"
+                    if use_funnel
+                    else f"Avg engagement {avg_engagement}%"
+                ),
                 "suggested_frequency": frequency
             })
 
-        # Sort by engagement
-        recommendations.sort(key=lambda x: x["avg_engagement"], reverse=True)
+        if self._funnel_hook_scores():
+            for hook, score in self._funnel_hook_scores().items():
+                if hook not in hook_stats:
+                    recommendations.append({
+                        "hook_type": hook,
+                        "avg_engagement": 0,
+                        "rank_score": score,
+                        "sample_size": 0,
+                        "reason": f"Funnel-qualified rank {score}",
+                        "suggested_frequency": "high" if score > 5 else "medium" if score > 2 else "low",
+                    })
+
+        # Sort by engagement / funnel rank
+        recommendations.sort(key=lambda x: x.get("rank_score", x["avg_engagement"]), reverse=True)
 
         # Return top 5
         return recommendations[:5]
@@ -387,18 +543,18 @@ class AnalyticsOptimizer:
         # Load analytics data and extract top-performing content
         topics = []
 
-        typefully_data = _read_analytics(
-            self.store, self.data_dir / "typefully_metrics.json", default={}
-        )
+        typefully_data = self._typefully_posts()
 
         # Get top 5 posts by engagement
         posts_by_engagement = sorted(
             [
                 (post_id, post)
                 for post_id, post in typefully_data.items()
-                if post.get("calculated_metrics", {}).get("engagement_rate", 0) > 0
+                if _numeric(post.get("calculated_metrics", {}).get("engagement_rate")) > 0
             ],
-            key=lambda x: x[1].get("calculated_metrics", {}).get("engagement_rate", 0),
+            key=lambda x: _numeric(
+                x[1].get("calculated_metrics", {}).get("engagement_rate")
+            ),
             reverse=True
         )[:5]
 
@@ -406,7 +562,9 @@ class AnalyticsOptimizer:
         for post_id, post in posts_by_engagement:
             topic = post.get("topic", "General AI")
             pillar = post.get("pillar", "unknown")
-            engagement = post.get("calculated_metrics", {}).get("engagement_rate", 0)
+            engagement = _numeric(
+                post.get("calculated_metrics", {}).get("engagement_rate")
+            )
 
             topics.append({
                 "topic": topic,
@@ -480,6 +638,8 @@ def main():
     parser.add_argument("--analytics", help="Path to analytics JSON file")
     parser.add_argument("--preferences", help="Path to preferences JSON file")
     parser.add_argument("--output", help="Output path for recommendations")
+    parser.add_argument("--data-dir", help="Data directory containing SQLite state")
+    parser.add_argument("--project-id", help="Project id for funnel-based ranking")
 
     args = parser.parse_args()
 
@@ -499,8 +659,23 @@ def main():
     else:
         preference_data = {}
 
+    data_dir = args.data_dir or str(Path(__file__).resolve().parent.parent / "data")
+    store = None
+    try:
+        from data.sqlite_store import SQLiteStore
+
+        store = SQLiteStore(data_dir=data_dir)
+    except Exception:
+        store = None
+
     # Generate recommendations
-    optimizer = AnalyticsOptimizer(analytics_data, preference_data)
+    optimizer = AnalyticsOptimizer(
+        analytics_data,
+        preference_data,
+        data_dir=data_dir,
+        store=store,
+        project_id=args.project_id,
+    )
     recommendations = optimizer.generate_content_recommendations()
 
     # Output

@@ -1,6 +1,7 @@
 """Job execution service for orchestration work."""
 
 import asyncio
+import inspect
 from typing import Any, Dict, List, Optional
 
 from .job_queue import JobQueueService
@@ -57,7 +58,9 @@ class JobRunner:
         except Exception as exc:
             category = categorize_exception(exc)
             failed = self.queue.fail_with_category(
-                job["job_id"], error=str(exc), category=category,
+                job["job_id"],
+                error=str(exc),
+                category=category,
             )
             logger.exception(
                 "job.failed",
@@ -84,6 +87,8 @@ class JobRunner:
             return self._fix_content(job)
         if kind == "sync_analytics":
             return self._sync_analytics(job)
+        if kind == "sync_reply_metrics":
+            return self._sync_reply_metrics(job)
         if kind == "sync_provider_analytics":
             return self._sync_provider_analytics(job)
         if kind == "publish_scheduled_post":
@@ -96,6 +101,12 @@ class JobRunner:
             return self._generate_carousel(job)
         if kind == "mine_ideas":
             return self._mine_ideas(job)
+        if kind == "generate_ideas":
+            return self._generate_ideas(job)
+        if kind == "approve_and_generate":
+            return self._approve_and_generate(job)
+        if kind == "mine_feedback_learning":
+            return self._mine_feedback_learning(job)
         raise ValueError(f"Unknown job kind: {kind}")
 
     def _generate_content(self, job: Dict[str, Any]) -> Dict[str, Any]:
@@ -119,6 +130,47 @@ class JobRunner:
         platforms = [platform] if platform else None
         project = self.project_manager.get_project(project_id)
         generator = scoped_generator_for_project(self.generator, project)
+        from services.generation_pipeline import (
+            GenerationPipeline,
+            default_critic_from_env,
+            default_writer_from_generator,
+            two_pass_enabled,
+        )
+
+        if two_pass_enabled(self.project_manager, project_id):
+            store = getattr(self.feedback_manager, "store", None)
+            materials = []
+            if store is not None:
+                materials = store.list_source_material_records(project_id=project_id) or []
+            pipeline = GenerationPipeline(
+                store=store,
+                project_manager=self.project_manager,
+                feedback_manager=self.feedback_manager,
+                writer=default_writer_from_generator(generator),
+                critic=default_critic_from_env(),
+            )
+            review_ids = []
+            quarantined = []
+            chosen = (platforms or ["twitter"])[0]
+            for _ in range(count):
+                result = pipeline.run(
+                    project_id,
+                    platform=chosen,
+                    content_type=payload.get("content_type") or "post",
+                    source_material=materials,
+                    channel=payload.get("channel", "JOB"),
+                )
+                if result.get("success") and result.get("review_id"):
+                    review_ids.append(result["review_id"])
+                elif result.get("quarantined"):
+                    quarantined.append(result.get("review_id"))
+            return {
+                "count": len(review_ids),
+                "review_ids": review_ids,
+                "quarantined": quarantined,
+                "pipeline": "two_pass",
+            }
+
         batch_result = generator.generate_batch(count=count, platforms=platforms)
         posts = batch_result.get("posts", []) if isinstance(batch_result, dict) else batch_result
 
@@ -138,8 +190,48 @@ class JobRunner:
     def _sync_analytics(self, job: Dict[str, Any]) -> Dict[str, Any]:
         if not self.analytics:
             raise RuntimeError("Analytics service is not configured")
-        result = self.analytics.sync_all_platforms()
+        payload = job.get("payload") or {}
+        project_id = payload.get("project_id") or job.get("project_id")
+        sync = self.analytics.sync_all_platforms
+        # Adapt thinly to analytics objects that predate the project_id kwarg
+        # (e.g. test doubles): only pass it when the signature accepts it.
+        accepts_project_id = False
+        try:
+            params = inspect.signature(sync).parameters
+            accepts_project_id = "project_id" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_project_id = False
+        if accepts_project_id:
+            result = sync(project_id=project_id)
+        else:
+            result = sync()
         return result if isinstance(result, dict) else {"result": result}
+
+    def _sync_reply_metrics(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        """Sync per-reply engagement stats; feed top performers to Idea Lab."""
+        if not self.project_manager:
+            raise RuntimeError("Project manager is not configured")
+        payload = job.get("payload") or {}
+        project_id = payload.get("project_id") or job.get("project_id")
+        if not project_id or not self.project_manager.get_project(project_id):
+            raise ValueError("project_id is required")
+
+        from services.idea_lab import IdeaLabService
+        from services.reply_metrics import ReplyMetricsService
+
+        idea_lab = IdeaLabService(self.queue.store)
+        service = ReplyMetricsService(
+            feedback_manager=self.feedback_manager,
+            project_manager=self.project_manager,
+            store=self.queue.store,
+            idea_lab=idea_lab,
+        )
+        result = service.sync_project(project_id)
+        if not result.get("success"):
+            raise RuntimeError("; ".join(result.get("errors") or ["sync failed"]))
+        return result
 
     def _nostr_publish_request(self, job: Dict[str, Any]) -> Dict[str, Any]:
         """Broadcast a signed Nostr event whose scheduled time has arrived."""
@@ -228,7 +320,9 @@ class JobRunner:
             },
         )
 
-    def _mark_scheduled_published(self, scheduled: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
+    def _mark_scheduled_published(
+        self, scheduled: Dict[str, Any], result: Dict[str, Any]
+    ) -> Dict[str, Any]:
         from datetime import datetime, timezone
 
         scheduled["status"] = "published"
@@ -318,11 +412,7 @@ class JobRunner:
 
         if not isinstance(fix, dict) or fix.get("skipped"):
             # Defensive: engine returned a structured skip instead of raising.
-            reason = (
-                fix.get("reason", "unknown")
-                if isinstance(fix, dict)
-                else "invalid_fix_result"
-            )
+            reason = fix.get("reason", "unknown") if isinstance(fix, dict) else "invalid_fix_result"
             logger.warning(
                 "job.fix_content.skipped_no_fix",
                 extra={
@@ -396,7 +486,9 @@ class JobRunner:
             raise ValueError("ZAI image generation not configured")
         result = asyncio.run(
             zai.generate_social_image(
-                topic=prompt, platform=platform, style=style,
+                topic=prompt,
+                platform=platform,
+                style=style,
             )
         )
         return {
@@ -421,7 +513,10 @@ class JobRunner:
             raise ValueError("Gamma carousel generation not configured")
         result = asyncio.run(
             gamma.generate_carousel(
-                content=content, title=title, num_cards=num_cards, platform=platform,
+                content=content,
+                title=title,
+                num_cards=num_cards,
+                platform=platform,
             )
         )
         return {
@@ -454,6 +549,108 @@ class JobRunner:
         idea_ids = [i.get("idea_id") for i in (ideas or []) if i.get("idea_id")]
         return {"success": True, "idea_ids": idea_ids}
 
+    def _generate_ideas(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        """Background idea generation for the Idea Lab dashboard routes.
+
+        Mirrors the former synchronous route bodies: optional pre-enrichment
+        (``enrich=True``, the old ``/api/ideas/mining/trigger`` behavior),
+        then either single-material (``material_id``) or project-wide idea
+        generation. LLM failures on the single-material path raise so the
+        job record surfaces the error; the project-wide path reports counts.
+        """
+        if not self.project_manager:
+            raise RuntimeError("Project manager is not configured")
+        payload = job.get("payload") or {}
+        project_id = payload.get("project_id") or job.get("project_id")
+        if not project_id or not self.project_manager.get_project(project_id):
+            raise ValueError("project_id is required")
+
+        from services.idea_lab import IdeaLabService
+
+        idea_lab = IdeaLabService(self.queue.store)
+
+        if payload.get("enrich"):
+            idea_lab.enrich_all_pending(project_id)
+
+        material_id = payload.get("material_id")
+        if material_id:
+            result = idea_lab.generate_ideas_from_material(material_id, project_id) or {}
+            if result.get("error"):
+                raise RuntimeError(str(result["error"]))
+            ideas = result.get("ideas") or []
+            idea_ids = [i.get("idea_id") for i in ideas if isinstance(i, dict) and i.get("idea_id")]
+            return {
+                "count": int(result.get("count", len(idea_ids))),
+                "idea_ids": idea_ids,
+                "skipped": 1 if result.get("skipped") else 0,
+            }
+
+        counts = idea_lab.generate_ideas_for_project(project_id) or {}
+        return {
+            "count": int(counts.get("generated", 0)),
+            "generated": int(counts.get("generated", 0)),
+            "skipped": int(counts.get("skipped", 0)),
+            "errors": int(counts.get("errors", 0)),
+        }
+
+    def _approve_and_generate(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        """Background approve-and-generate for Idea Lab content ideas."""
+        if not self.feedback_manager:
+            raise RuntimeError("Feedback manager is not configured")
+        if not self.project_manager:
+            raise RuntimeError("Project manager is not configured")
+        payload = job.get("payload") or {}
+        project_id = payload.get("project_id") or job.get("project_id")
+        if not project_id or not self.project_manager.get_project(project_id):
+            raise ValueError("project_id is required")
+        idea_id = payload.get("idea_id")
+        if not idea_id:
+            raise ValueError("idea_id is required")
+
+        from services.idea_lab import IdeaLabService
+
+        idea_lab = IdeaLabService(self.queue.store)
+        result = idea_lab.approve_and_generate_content(
+            idea_id=idea_id,
+            project_id=project_id,
+            feedback_manager=self.feedback_manager,
+            target_platforms=payload.get("target_platforms"),
+        )
+        if not result.get("success"):
+            errors = result.get("errors") or []
+            detail = "; ".join(
+                f"{e.get('platform')}: {e.get('error')}" for e in errors if isinstance(e, dict)
+            )
+            raise RuntimeError(detail or "Approve-and-generate failed")
+        return {
+            "idea_id": idea_id,
+            "review_ids": result.get("review_ids") or [],
+            "generated_platforms": result.get("generated_platforms") or [],
+        }
+
+    def _mine_feedback_learning(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.project_manager:
+            raise RuntimeError("Project manager is not configured")
+        payload = job.get("payload") or {}
+        project_id = payload.get("project_id") or job.get("project_id")
+        if not project_id or not self.project_manager.get_project(project_id):
+            raise ValueError("project_id is required")
+
+        update_brand_voice = bool(payload.get("update_brand_voice", False))
+        force = bool(payload.get("force", False))
+
+        from learning.feedback_miner import FeedbackMiner
+
+        miner = FeedbackMiner(
+            store=self.queue.store,
+            project_manager=self.project_manager,
+        )
+        return miner.mine(
+            project_id=project_id,
+            update_brand_voice=update_brand_voice,
+            force=force,
+        )
+
     def _sync_provider_analytics(self, job: Dict[str, Any]) -> Dict[str, Any]:
         if not self.analytics:
             raise RuntimeError("Analytics service is not configured")
@@ -461,8 +658,6 @@ class JobRunner:
         if isinstance(result, dict):
             return {
                 "success": True,
-                "synced": list(
-                    result.get("synced_platforms") or result.get("synced") or []
-                ),
+                "synced": list(result.get("synced_platforms") or result.get("synced") or []),
             }
         return {"success": True, "synced": []}

@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily Draper analytics sync (Typefully post registry + X metrics)
+Requires=draper-analytics-sync.service
+
+[Timer]
+OnCalendar=*-*-* 05:30:00 UTC
+Persistent=true
+RandomizedDelaySec=300
+Unit=draper-analytics-sync.service
+
+[Install]
+WantedBy=timers.target

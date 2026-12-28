@@ -90,6 +90,18 @@ class TestValidatePayloadContracts:
         with pytest.raises(pydantic.ValidationError):
             validate_payload("mine_ideas", {})
 
+    def test_validate_mine_feedback_learning_defaults_update_brand_voice_false(self):
+        from services.job_types import MineFeedbackLearningPayload
+
+        result = validate_payload(
+            "mine_feedback_learning", {"project_id": "p1"}
+        )
+        assert isinstance(result, MineFeedbackLearningPayload)
+        assert result.project_id == "p1"
+        assert result.update_brand_voice is False
+        with pytest.raises(pydantic.ValidationError):
+            validate_payload("mine_feedback_learning", {})
+
     def test_validate_sync_provider_analytics_accepts_empty_payload(self):
         result = validate_payload("sync_provider_analytics", {})
         assert isinstance(result, SyncProviderAnalyticsPayload)
@@ -122,9 +134,13 @@ class TestRegistries:
         "generate_visual",
         "generate_carousel",
         "mine_ideas",
+        "generate_ideas",
+        "approve_and_generate",
+        "mine_feedback_learning",
         "sync_provider_analytics",
         "publish_scheduled_post",
         "sync_analytics",
+        "sync_reply_metrics",
         "nostr_publish_request",
     }
 
@@ -138,7 +154,7 @@ class TestRegistries:
 
     def test_all_job_kinds_constant_matches_payload_registry(self):
         assert ALL_JOB_KINDS == frozenset(KIND_PAYLOAD_REGISTRY.keys())
-        assert len(ALL_JOB_KINDS) == 9
+        assert len(ALL_JOB_KINDS) == 13
 
     def test_payload_registry_generate_content_class_name(self):
         assert (

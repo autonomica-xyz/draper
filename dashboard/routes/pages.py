@@ -33,6 +33,7 @@ from fastapi.responses import (
     RedirectResponse,
 )
 from fastapi.templating import Jinja2Templates
+from starlette.concurrency import run_in_threadpool
 
 from dashboard.dependencies import get_container
 from dashboard.middleware.auth import (
@@ -75,6 +76,7 @@ def _record_auth_event(
 
     Records only the client IP and outcome labels — never submitted token
     material. Failures here must never break the login flow itself.
+    Called via ``run_in_threadpool`` by the login route (SQLite write).
     """
     from dashboard.middleware.rate_limit import client_ip
 
@@ -126,7 +128,9 @@ async def login(
     # failed attempts count against the budget; success clears the bucket.
     login_limiter = getattr(container, "login_limiter", None)
     if login_limiter is not None and login_limiter.is_locked(request):
-        _record_auth_event(container, request, succeeded=False, throttled=True)
+        await run_in_threadpool(
+            _record_auth_event, container, request, succeeded=False, throttled=True
+        )
         return JSONResponse(
             status_code=429,
             content={
@@ -135,18 +139,24 @@ async def login(
             },
         )
     token = token.strip().strip('"').strip("'")
-    principal = container.access_policy.authenticate(token, container.store)
+    principal = await run_in_threadpool(
+        container.access_policy.authenticate, token, container.store
+    )
     if not principal:
         if login_limiter is not None:
             login_limiter.record_failure(request)
-        _record_auth_event(container, request, succeeded=False)
+        await run_in_threadpool(
+            _record_auth_event, container, request, succeeded=False
+        )
         return JSONResponse(
             status_code=401,
             content={"success": False, "error": "Unauthorized"},
         )
     if login_limiter is not None:
         login_limiter.reset(request)
-    _record_auth_event(container, request, succeeded=True, principal=principal)
+    await run_in_threadpool(
+        _record_auth_event, container, request, succeeded=True, principal=principal
+    )
     response = RedirectResponse(url="/", status_code=303)
     response.set_cookie(
         "draper_dashboard_token",
@@ -174,29 +184,34 @@ async def home(
     project_id = request.query_params.get("project")
     from datetime import datetime
 
-    projects = _visible_projects(request)
-    current_project = _current_project_for_request(request, project_id)
+    def _load_page_data():
+        projects = _visible_projects(request)
+        current_project = _current_project_for_request(request, project_id)
+        analytics, content, scheduled = _load_tab_data(current_project)
+        return projects, current_project, analytics, content, scheduled
 
-    if active_tab == "analytics":
-        analytics = container.dashboard.get_analytics_data()
-        content = None
-        scheduled = None
-    elif active_tab == "scheduled":
-        analytics = None
-        content = None
-        scheduled = container.dashboard.get_scheduled_posts(
-            project_id=current_project.project_id if current_project else None
-        )
-    else:
-        analytics = None
-        content = (
-            container.dashboard.get_content_to_evaluate(
+    def _load_tab_data(current_project):
+        if active_tab == "analytics":
+            return container.dashboard.get_analytics_data(), None, None
+        elif active_tab == "scheduled":
+            scheduled = container.dashboard.get_scheduled_posts(
                 project_id=current_project.project_id if current_project else None
             )
-            if active_tab in ("pipeline", None)
-            else None
-        )
-        scheduled = None
+            return None, None, scheduled
+        else:
+            content = (
+                container.dashboard.get_content_to_evaluate(
+                    project_id=current_project.project_id if current_project else None
+                )
+                if active_tab in ("pipeline", None)
+                else None
+            )
+            return None, content, None
+
+    # SQLite / snapshot reads run off the event loop.
+    projects, current_project, analytics, content, scheduled = (
+        await run_in_threadpool(_load_page_data)
+    )
 
     return templates.TemplateResponse(
         request,
@@ -222,7 +237,14 @@ async def analytics_page(
 ):
     from datetime import datetime
 
-    analytics = container.dashboard.get_analytics_data()
+    def _load_page_data():
+        return (
+            _visible_projects(request),
+            _current_project_for_request(request),
+            container.dashboard.get_analytics_data(),
+        )
+
+    projects, current_project, analytics = await run_in_threadpool(_load_page_data)
 
     return templates.TemplateResponse(
         request,
@@ -234,8 +256,8 @@ async def analytics_page(
             "content": None,
             "scheduled": None,
             "datetime": datetime,
-            "projects": _visible_projects(request),
-            "current_project": _current_project_for_request(request),
+            "projects": projects,
+            "current_project": current_project,
         },
     )
 
@@ -252,10 +274,14 @@ async def scheduled_posts_page(
 ):
     from datetime import datetime
 
-    current_project = _current_project_for_request(request)
-    scheduled = container.dashboard.get_scheduled_posts(
-        project_id=current_project.project_id if current_project else None
-    )
+    def _load_page_data():
+        current_project = _current_project_for_request(request)
+        scheduled = container.dashboard.get_scheduled_posts(
+            project_id=current_project.project_id if current_project else None
+        )
+        return _visible_projects(request), current_project, scheduled
+
+    projects, current_project, scheduled = await run_in_threadpool(_load_page_data)
 
     return templates.TemplateResponse(
         request,
@@ -267,7 +293,7 @@ async def scheduled_posts_page(
             "content": None,
             "scheduled": scheduled,
             "datetime": datetime,
-            "projects": _visible_projects(request),
+            "projects": projects,
             "current_project": current_project,
         },
     )
@@ -291,20 +317,28 @@ async def generate_content(
     request: Request,
     container: Any = Depends(get_container),
 ):
-    current_project = _current_project_for_request(request)
-    if not current_project:
+    def _enqueue_generation():
+        current_project = _current_project_for_request(request)
+        if not current_project:
+            return None
+        _require_project_access(request, current_project.project_id, "editor")
+
+        # Long LLM work runs in the worker: enqueue instead of generating
+        # inline so the event loop (and this request) never blocks on it.
+        return container.job_queue.enqueue(
+            "generate_content",
+            project_id=current_project.project_id,
+            payload={
+                "project_id": current_project.project_id,
+                "count": 5,
+                "channel": "DASHBOARD",
+            },
+        )
+
+    if await run_in_threadpool(_enqueue_generation) is None:
         return RedirectResponse(
             url="/?tab=pipeline&error=project_required", status_code=303
         )
-    _require_project_access(request, current_project.project_id, "editor")
-    generator = container.get_generator_for_project(current_project.project_id)
-    result = generator.generate_batch(count=5)
-    batch = result.get("posts", []) if isinstance(result, dict) else result
-
-    for post in batch:
-        post["project_id"] = current_project.project_id
-        post["project_name"] = current_project.name
-        container.feedback_manager.post_content_for_review(post, "DASHBOARD")
 
     return RedirectResponse(url="/?tab=pipeline", status_code=303)
 
@@ -321,34 +355,40 @@ async def publish_all_to_nostr(
 ):
     from integrations.publishing_provider import PublishRequest
 
-    current_project = _current_project_for_request(request)
-    if not current_project:
+    def _publish_all():
+        current_project = _current_project_for_request(request)
+        if not current_project:
+            return None
+        _require_project_access(request, current_project.project_id, "publisher")
+        content_queue = [
+            review
+            for review in container.feedback_manager.get_pending_reviews(limit=100)
+            if _resolve_record_project_id(request, review) == current_project.project_id
+        ][:10]
+
+        published_count = 0
+        for review in content_queue:
+            post_data = review["post_data"]
+
+            publish_request = PublishRequest(
+                content=post_data.get("content", ""), platform="nostr"
+            )
+            result = container.publishing_manager.publish(
+                publish_request, provider_name="nostr"
+            )
+
+            if result.success:
+                container.feedback_manager.process_feedback(
+                    review["review_id"], "approve", "Published to Nostr"
+                )
+                published_count += 1
+        return published_count
+
+    # Nostr publishing is sync network I/O -- run off the event loop.
+    if await run_in_threadpool(_publish_all) is None:
         return RedirectResponse(
             url="/?tab=pipeline&error=project_required", status_code=303
         )
-    _require_project_access(request, current_project.project_id, "publisher")
-    content_queue = [
-        review
-        for review in container.feedback_manager.get_pending_reviews(limit=100)
-        if _resolve_record_project_id(request, review) == current_project.project_id
-    ][:10]
-
-    published_count = 0
-    for review in content_queue:
-        post_data = review["post_data"]
-
-        publish_request = PublishRequest(
-            content=post_data.get("content", ""), platform="nostr"
-        )
-        result = container.publishing_manager.publish(
-            publish_request, provider_name="nostr"
-        )
-
-        if result.success:
-            container.feedback_manager.process_feedback(
-                review["review_id"], "approve", "Published to Nostr"
-            )
-            published_count += 1
 
     return RedirectResponse(url="/?tab=pipeline", status_code=303)
 
@@ -361,14 +401,19 @@ async def publish_note_to_nostr(
 ):
     from integrations.publishing_provider import PublishRequest
 
-    current_project = _current_project_for_request(request)
-    if not current_project:
-        return {"success": False, "message": "project_id is required"}
-    _require_project_access(request, current_project.project_id, "publisher")
+    def _publish_note():
+        current_project = _current_project_for_request(request)
+        if not current_project:
+            return None
+        _require_project_access(request, current_project.project_id, "publisher")
+        publish_request = PublishRequest(content=note, platform="nostr")
+        return container.publishing_manager.publish(
+            publish_request, provider_name="nostr"
+        )
 
-    publish_request = PublishRequest(content=note, platform="nostr")
-    result = container.publishing_manager.publish(
-        publish_request, provider_name="nostr"
-    )
+    # Nostr publishing is sync crypto + network I/O -- run off the loop.
+    result = await run_in_threadpool(_publish_note)
+    if result is None:
+        return {"success": False, "message": "project_id is required"}
 
     return {"success": result.success, "message": result.error or "Published"}

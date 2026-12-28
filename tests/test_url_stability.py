@@ -620,6 +620,37 @@ class TestPostingStrategyURLContract:
             "the frontend (unified.html) fetches this exact URL."
         )
 
+    async def test_profile_and_strategy_saves_keep_other_settings(
+        self, app, container, project_id
+    ):
+        pm = container.project_manager
+        extra = {
+            "postiz_dedicated_instance": True,
+            "ban_founder_voice": False,
+            "reply_guardrails": {"daily_cap": 3},
+        }
+        pm.save_project_settings(
+            project_id, {**(pm.get_project_settings(project_id) or {}), **extra}
+        )
+        headers = {"x-csrf-token": container.csrf.current_token()}
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            strategy = await ac.post(
+                f"/api/projects/{project_id}/posting-strategy",
+                json={"default": {"posts_per_day": 4}},
+                headers=headers,
+            )
+            toggle = await ac.post(
+                f"/api/projects/{project_id}/social-profiles/toggle",
+                json={"account_id": "acct-1", "platform": "twitter", "enabled": True},
+                headers=headers,
+            )
+        assert strategy.status_code == toggle.status_code == 200
+        saved = pm.get_project_settings(project_id)
+        assert {key: saved.get(key) for key in extra} == extra
+        assert saved["posting_strategy"]["posts_per_day"] == 4
+        assert [p["account_id"] for p in saved["social_profiles"]] == ["acct-1"]
+
     async def test_post_posting_strategy_singular_path_resolves(
         self, app, container, project_id
     ):
@@ -643,6 +674,60 @@ class TestPostingStrategyURLContract:
             f"POST singular posting-strategy path returned {resp.status_code}; "
             "the frontend (unified.html) posts to this exact URL."
         )
+
+
+class TestSyncAnalyticsFormContract:
+    """Regression: the Sync Analytics buttons in unified.html must POST to
+    ``/sync-analytics`` with a CSRF token.
+
+    The old form used ``method="GET"``, so clicking the button hit the 405
+    JSON error ("Use POST /sync-analytics...") instead of enqueueing the
+    sync job. Both the populated-state and the empty-state branches must
+    carry the POST + ``prepareSyncAnalyticsSubmit`` contract.
+    """
+
+    def test_sync_analytics_forms_use_post_with_csrf_hook(self):
+        text = _FRONTEND_TEMPLATE.read_text(encoding="utf-8")
+        form_tags = re.findall(
+            r'<form\b[^>]*action=["\"]/sync-analytics["\"][^>]*>', text
+        )
+        assert len(form_tags) >= 2, (
+            "Expected Sync Analytics forms in both the populated and empty "
+            f"analytics branches of unified.html; found {len(form_tags)}"
+        )
+        for tag in form_tags:
+            method = re.search(r'method=["\"]([a-zA-Z]+)["\"]', tag, re.IGNORECASE)
+            assert method, f"Sync Analytics form has no method attribute: {tag}"
+            assert method.group(1).upper() == "POST", (
+                f"Sync Analytics form must POST (GET returns the 405 JSON "
+                f"error page): {tag}"
+            )
+            assert "prepareSyncAnalyticsSubmit" in tag, (
+                f"Sync Analytics form must inject the CSRF token via "
+                f"prepareSyncAnalyticsSubmit on submit: {tag}"
+            )
+
+    def test_no_get_sync_analytics_form_remains(self):
+        text = _FRONTEND_TEMPLATE.read_text(encoding="utf-8")
+        assert not re.search(
+            r'<form\b[^>]*method=["\"]GET["\"][^>]*action=["\"]/sync-analytics',
+            text,
+            re.IGNORECASE,
+        ), "A method=GET /sync-analytics form is still present in unified.html"
+
+    def test_post_sync_analytics_with_csrf_redirects_to_analytics(
+        self, client, container, project_id
+    ):
+        # Behavioral half of the contract: the form's target POST enqueues
+        # the sync job and redirects to /analytics?sync=queued (303).
+        token = container.csrf.current_token()
+        resp = client.post(
+            "/sync-analytics",
+            data={"csrf_token": token},
+            follow_redirects=False,
+        )
+        assert resp.status_code == 303
+        assert resp.headers["location"] == "/analytics?sync=queued"
 
 
 class TestFrontendFetchURLsResolve:

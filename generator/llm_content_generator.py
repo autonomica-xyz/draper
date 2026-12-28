@@ -27,6 +27,7 @@ except ImportError:
 
 import litellm
 from litellm import completion
+from services.llm_provider_config import llm_extra_completion_kwargs
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 
@@ -170,6 +171,77 @@ class LLMContentGenerator:
             except Exception:
                 pass
         return ""
+
+
+    def _project_id(self) -> str:
+        if not self.project:
+            return ""
+        return str(getattr(self.project, "project_id", "") or "")
+
+    def _sqlite_store(self):
+        """Best-effort SQLiteStore rooted at strategies_path/data."""
+        try:
+            from data.sqlite_store import SQLiteStore
+
+            return SQLiteStore(data_dir=str(self.strategies_path / "data"))
+        except Exception:
+            return None
+
+    def _voice_ban_policy(self) -> dict:
+        from services.content_quality import resolve_voice_ban_policy, resolve_voice_ban_policy_from_store
+
+        project_id = self._project_id()
+        store = self._sqlite_store()
+        if store is not None and project_id:
+            try:
+                return resolve_voice_ban_policy_from_store(store, project_id)
+            except Exception:
+                pass
+        return resolve_voice_ban_policy()
+
+    def _quality_prompt_block(self) -> str:
+        """Inject content_plan + HARD BANS (+ founder guidance) into generation prompts."""
+        from services.content_quality import (
+            founder_voice_guidance,
+            hard_ban_section,
+        )
+        from services.idea_lab import IdeaLabService
+
+        policy = self._voice_ban_policy()
+        parts: list[str] = []
+
+        content_plan = self._load_project_content_plan()
+        if content_plan and content_plan.strip():
+            parts.append(
+                "CONTENT PLAN (must obey themes/pillars/formats; do not invent off-plan angles):\n"
+                + content_plan.strip()[:4000]
+            )
+
+        brand_voice = self._load_brand_voice_markdown() or ""
+        learned = IdeaLabService._extract_learned_bans_section(brand_voice)
+        if learned:
+            parts.append(
+                "Learned bans (must obey — from prior review feedback):\n" + learned[:2500]
+            )
+
+        parts.append(hard_ban_section(policy, include_generation_extras=True))
+        guidance = founder_voice_guidance(policy)
+        if guidance:
+            parts.append(guidance)
+        return "\n\n".join(parts)
+
+    def _post_fails_quality_gate(self, post: dict) -> str | None:
+        """Apply the shared mining post-gate to a generated post dict."""
+        from services.content_quality import content_fails_quality_gate
+
+        policy = self._voice_ban_policy()
+        return content_fails_quality_gate(
+            post.get("topic") or "",
+            post.get("content") or "",
+            post.get("hook_type") or "",
+            source_text="",
+            ban_founder_voice=policy.get("ban_founder_voice", True),
+        )
 
     def _load_brand_voice_skill(self) -> str:
         """Load brand voice skill from knowledge-work-plugins"""
@@ -501,6 +573,9 @@ class LLMContentGenerator:
                 }
                 if "api_base" in override:
                     completion_kwargs["api_base"] = override["api_base"]
+                # Provider-specific request-body extensions (e.g. disabling
+                # z.ai GLM reasoning via LLM_EXTRA_BODY).
+                completion_kwargs.update(llm_extra_completion_kwargs())
                 response = completion(**completion_kwargs)
             else:
                 model = os.getenv("LLM_MODEL", "claude-3-5-sonnet-20241022")
@@ -509,7 +584,8 @@ class LLMContentGenerator:
                     messages=[{"role": "user", "content": prompt}],
                     max_tokens=max_tokens,
                     num_retries=3,
-                    fallbacks=["gpt-4o", "gemini-2.0-flash-exp"]
+                    fallbacks=["gpt-4o", "gemini-2.0-flash-exp"],
+                    **llm_extra_completion_kwargs(),
                 )
 
             # Track usage and cost
@@ -517,6 +593,15 @@ class LLMContentGenerator:
 
             # Extract content from response
             content = response.choices[0].message.content
+
+            # Reasoning models (e.g. z.ai GLM) can spend the entire max_tokens
+            # budget on hidden reasoning and return an empty message.content.
+            # Treat that as a failure so tenacity retries instead of silently
+            # saving an empty draft.
+            if content is None or not str(content).strip():
+                raise ValueError(
+                    "LLM returned empty content (model may have spent max_tokens on reasoning)"
+                )
 
             return content
 
@@ -606,10 +691,13 @@ class LLMContentGenerator:
         project_name = getattr(self.project, "name", None) or getattr(getattr(self.project, "config", None), "name", None) or "this brand"
         if self.project is not None:
             project_name = getattr(self.project, "name", None) or project_name
+        quality_block = self._quality_prompt_block()
         prompt = f"""You write social content for {project_name}.
 Follow the BRAND VOICE GUIDELINES below as the source of truth. Do not invent a different product, company, or audience.
 If guidelines conflict with any generic defaults, the guidelines win.
 {brand_voice_context}
+
+{quality_block}
 
 CONTENT PILLAR: {pillar.replace('_', ' ').upper()}
 {strategy_context}
@@ -706,12 +794,15 @@ FORMAT: Return ONLY the thread content, starting with the first tweet."""
         linkedin_hook = self._select_hook()
         hook_guidance = self._get_hook_pattern_guidance(linkedin_hook, "linkedin")
 
+        quality_block = self._quality_prompt_block()
         prompt = f"""You write social content for the active marketing project. Follow BRAND VOICE GUIDELINES as source of truth.
 
 CONTEXT:
 - Use only the brand voice guidelines and content plan for this project.
 - Do not write about unrelated products (including generic AI-agent platforms) unless the brand voice says so.
 {brand_voice_context}
+
+{quality_block}
 
 CONTENT PILLAR: {pillar.replace('_', ' ').upper()}
 {strategy_context}
@@ -1382,6 +1473,10 @@ FORMAT: Return ONLY the LinkedIn post content."""
                 pillar = random.choice(pillars) if pillars else self._select_pillar()
                 post = self.generate_linkedin_post(pillar=pillar)
 
+            reason = self._post_fails_quality_gate(post)
+            if reason:
+                # Drop drafts that violate shared quality bans (same gate as Idea Lab).
+                continue
             batch.append(post)
 
         return {
@@ -1840,6 +1935,7 @@ FORMAT: Return ONLY the {target} post content."""
         archetype: Optional[str] = None,
         pillar: Optional[str] = None,
         num_slides: int = 5,
+        content: Optional[str] = None,
     ) -> Dict:
         """Generate structured carousel copy with slide-by-slide content.
 
@@ -1852,6 +1948,10 @@ FORMAT: Return ONLY the {target} post content."""
                 mini_case_study. Auto-selected if None.
             pillar: Content pillar.
             num_slides: Total slides including cover and CTA (default 5).
+            content: Authoritative source text. When provided, slides must be
+                derived from this content instead of the topic/pillar alone;
+                this keeps regenerated carousels locked to the review they
+                belong to even when topic and title are empty.
 
         Returns:
             Dict with slides list, archetype, and metadata.
@@ -1871,12 +1971,44 @@ FORMAT: Return ONLY the {target} post content."""
         hook_type = self._select_hook()
         hook_guidance = self._get_hook_pattern_guidance(hook_type, "linkedin")
 
+        # When source content is supplied, it outranks topic/pillar: the slides
+        # must summarize that text so media regen can't drift off-topic.
+        locked = bool(content and content.strip())
+        if locked:
+            source_text = content.strip()
+            if len(source_text) > 2500:
+                source_text = source_text[:2500].rstrip() + "\n…[truncated]"
+            # Prefer explicit topic; otherwise derive from the review content so
+            # we never fall back to brand/content-plan defaults when locked.
+            locked_topic = (topic or "").strip() or self._extract_topic(source_text)
+            source_section = (
+                "SOURCE CONTENT (authoritative — summarize this exact text):\n"
+                f"{source_text}\n\n"
+            )
+            topic_line = locked_topic or "the subject of the SOURCE CONTENT above"
+            lock_rule = (
+                "7. LOCKED SUBJECT — do not invent a new topic/product category. "
+                "Every slide must be derived from the SOURCE CONTENT above. "
+                "Do not invent, switch to, or pad with a different topic "
+                "(including engagement-bait / behind-the-scenes / fake-percentage "
+                "hooks), even if it fits the pillar.\n"
+            )
+        else:
+            locked_topic = None
+            source_section = ""
+            topic_line = topic or (
+                "AI agents/autonomous systems"
+                if self._is_draper_project()
+                else "themes from the brand guidelines and content plan"
+            )
+            lock_rule = ""
+
         prompt = f"""You are a social media carousel designer for {self._project_display_name()}.
 
 {brand_voice_context}
 
-CONTENT PILLAR: {pillar.replace('_', ' ').upper()}
-TOPIC: {topic or ('AI agents/autonomous systems' if self._is_draper_project() else 'themes from the brand guidelines and content plan')}
+{source_section}CONTENT PILLAR: {pillar.replace('_', ' ').upper()}
+TOPIC: {topic_line}
 
 CAROUSEL ARCHETYPE: {archetype}
 Description: {archetype_info['description']}
@@ -1898,7 +2030,7 @@ RULES:
 4. Tone: {('professional' if archetype in ('framework', 'data_story', 'mini_case_study') else 'conversational')}
 5. Use specific numbers, examples, or frameworks where possible
 6. No placeholders — write the actual content
-
+{lock_rule}
 OUTPUT FORMAT (return exactly this JSON structure):
 ```json
 {{
@@ -1928,7 +2060,11 @@ OUTPUT FORMAT (return exactly this JSON structure):
             }
 
         slides_data["pillar"] = pillar
-        slides_data["topic"] = topic or self._extract_topic(cleaned)
+        if locked and locked_topic:
+            slides_data["topic"] = locked_topic
+        else:
+            slides_data["topic"] = topic or self._extract_topic(cleaned)
+        slides_data["content_locked"] = locked
         slides_data["generated_at"] = datetime.now(timezone.utc).isoformat()
         slides_data["num_slides"] = num_slides
         slides_data["platform"] = "carousel"

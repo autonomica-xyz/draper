@@ -122,3 +122,5 @@ def test_sqlite_store_threaded_review_writes_are_safe(tmp_path):
 
     store = SQLiteStore(data_dir=tmp_path, db_path=db_path, migrate=False)
     assert len(store.list_review_records(project_id="project-a")) == 30
+    assert store.get_meta("schema_phase2_growth_v1") == "1"
+    assert store.get_meta("schema_reviews_v2") == "1"

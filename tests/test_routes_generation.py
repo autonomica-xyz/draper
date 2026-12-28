@@ -163,6 +163,7 @@ class TestBehavioralEquivalence:
                 "count": 2,
                 "platform": "twitter",
                 "project_id": project_id,
+                "sync": True,
             },
             headers={"x-csrf-token": token},
         )
@@ -204,6 +205,7 @@ class TestBehavioralEquivalence:
                 "count": 1,
                 "platform": "twitter",
                 "project_id": project_id,
+                "sync": True,
             },
             headers={"x-csrf-token": token},
         )

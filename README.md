@@ -30,6 +30,13 @@ The product is the loop: plan, draft, review, schedule.
   approve it.
 - Schedule approved work through Typefully (X, LinkedIn, Threads, Mastodon),
   Late (Instagram, TikTok, YouTube, and others), or Nostr.
+- Draft replies and quote posts with per-project pacing rules
+  ([docs/replies.md](docs/replies.md)).
+- Reach Reddit, Instagram, Telegram, Discord and others through your own Postiz
+  server, off by default ([docs/postiz.md](docs/postiz.md)).
+- Connect an AI agent over MCP with a token limited to one project, and
+  optionally to ideas or drafts only
+  ([docs/mcp-ideas-scope.md](docs/mcp-ideas-scope.md)).
 - See a calendar of what is queued, plus analytics on what already went out.
 
 ![A generated carousel attached to a LinkedIn draft, still waiting on approval](screenshots/3-visual-prop.png)
@@ -47,8 +54,10 @@ Drafts follow the brand voice, hooks, and CTAs you configure per project.
 
 ![Fix and resubmit: tag what is wrong and send the draft back for a rewrite](screenshots/2-fix-and-resubmit.png)
 
-That last check is the whole safety model: content is tagged at generation, and
-scheduling will refuse to post it under the wrong project.
+Content is tagged at generation, and scheduling will refuse to post it under the
+wrong project. Before anything publishes, Draper also checks the draft for
+unfilled placeholders, banned claims, dead links and recent duplicates. See
+[publishing safety](docs/publishing-safety.md) for the checks and settings.
 
 ## Get started
 
@@ -85,6 +94,10 @@ example at [examples/content_plan.simple.example.md](examples/content_plan.simpl
 | --- | --- |
 | Deploy, back up, or lock down the dashboard | [docs/production.md](docs/production.md) |
 | Write content plans the generator can parse | [docs/content-plan-format.md](docs/content-plan-format.md) |
+| Set up publish checks, voice rules and other project settings | [docs/publishing-safety.md](docs/publishing-safety.md) |
+| Schedule replies and set their limits | [docs/replies.md](docs/replies.md) |
+| Publish through a Postiz server | [docs/postiz.md](docs/postiz.md) |
+| Connect an agent with a limited MCP token | [docs/mcp-ideas-scope.md](docs/mcp-ideas-scope.md) |
 | Publish to Nostr | [docs/nostr-publishing.md](docs/nostr-publishing.md) |
 | Contribute or run tests | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Report a security issue | [SECURITY.md](SECURITY.md) |

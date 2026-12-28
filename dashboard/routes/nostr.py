@@ -24,6 +24,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
+from starlette.concurrency import run_in_threadpool
 
 from dashboard.dependencies import (
     get_nostr_signing,
@@ -65,7 +66,10 @@ def _nostr_expected_pubkey(secret_service: Any, project_id: Optional[str]) -> Op
 @router.get("/nostr/sign", response_class=HTMLResponse)
 async def nostr_sign_page(request: Request):
     """NIP-07 signing page; project comes from ?project= or the default."""
-    project_id = request.query_params.get("project") or _default_project_id_for_request(request)
+    # SQLite current-project read -- run off the event loop.
+    project_id = request.query_params.get("project") or (
+        await run_in_threadpool(_default_project_id_for_request, request)
+    )
     if project_id:
         _require_project_access(request, project_id, "publisher")
     elif _request_principal(request).is_scoped:
@@ -92,10 +96,11 @@ async def get_nostr_status(
     secret_service: Any = Depends(get_secret_service),
 ):
     _require_project_access(request, project_id, "viewer")
-    summary = signing.get_status_summary(project_id)
-    summary["expected_pubkey"] = _nostr_expected_pubkey(secret_service, project_id) or summary.get(
-        "expected_pubkey"
+    summary = await run_in_threadpool(signing.get_status_summary, project_id)
+    expected = await run_in_threadpool(
+        _nostr_expected_pubkey, secret_service, project_id
     )
+    summary["expected_pubkey"] = expected or summary.get("expected_pubkey")
     summary["project_id"] = project_id
     return {"success": True, **summary}
 
@@ -109,7 +114,8 @@ async def list_signing_requests(
     signing: Any = Depends(get_nostr_signing),
 ):
     _require_project_access(request, project_id, "viewer")
-    records = signing.store.list_nostr_request_records(
+    records = await run_in_threadpool(
+        signing.store.list_nostr_request_records,
         project_id=project_id,
         status=status or None,
         review_id=review_id or None,
@@ -140,7 +146,7 @@ async def create_signing_request(
             content={"success": False, "error": "review_id is required"},
         )
 
-    review = signing.store.get_review_record(review_id)
+    review = await run_in_threadpool(signing.store.get_review_record, review_id)
     if not review or review.get("project_id") != project_id:
         return JSONResponse(
             status_code=404,
@@ -148,16 +154,18 @@ async def create_signing_request(
         )
 
     try:
-        record = signing.create_request_for_review(
+        record = await run_in_threadpool(
+            signing.create_request_for_review,
             review_id,
             scheduled_at=body.get("scheduled_at"),
             relays=body.get("relays"),
         )
     except NostrSigningError as exc:
-        return JSONResponse(
-            status_code=400,
-            content={"success": False, "error": str(exc)},
-        )
+        status_code = 409 if getattr(exc, "code", None) == "QUARANTINED" else 400
+        content = {"success": False, "error": str(exc)}
+        if getattr(exc, "code", None):
+            content["code"] = exc.code
+        return JSONResponse(status_code=status_code, content=content)
 
     return {"success": True, "request": _public_request(record)}
 
@@ -180,7 +188,9 @@ async def accept_signed_events(
             content={"success": False, "error": "JSON body required"},
         )
 
-    existing = signing.store.get_nostr_request_record(request_id)
+    existing = await run_in_threadpool(
+        signing.store.get_nostr_request_record, request_id
+    )
     if not existing or existing.get("project_id") != project_id:
         return JSONResponse(
             status_code=404,
@@ -196,10 +206,14 @@ async def accept_signed_events(
             content={"success": False, "error": "signed event(s) required"},
         )
 
-    expected_pubkey = _raw_pinned_pubkey(secret_service, project_id)
+    expected_pubkey = await run_in_threadpool(
+        _raw_pinned_pubkey, secret_service, project_id
+    )
 
     try:
-        record = signing.accept_signature(
+        # Signature verification (schnorr + anti-tamper) is sync work.
+        record = await run_in_threadpool(
+            signing.accept_signature,
             request_id,
             signed_events,
             expected_pubkey=expected_pubkey,
@@ -221,7 +235,9 @@ async def cancel_signing_request(
     signing: Any = Depends(get_nostr_signing),
 ):
     _require_project_access(request, project_id, "publisher")
-    existing = signing.store.get_nostr_request_record(request_id)
+    existing = await run_in_threadpool(
+        signing.store.get_nostr_request_record, request_id
+    )
     if not existing or existing.get("project_id") != project_id:
         return JSONResponse(
             status_code=404,
@@ -229,7 +245,7 @@ async def cancel_signing_request(
         )
 
     try:
-        record = signing.cancel_request(request_id)
+        record = await run_in_threadpool(signing.cancel_request, request_id)
     except NostrSigningError as exc:
         return JSONResponse(
             status_code=400,
@@ -246,7 +262,8 @@ async def publish_due_nostr(
 ):
     """Manually sweep due signed events (the job queue also does this)."""
     _require_project_access(request, project_id, "publisher")
-    results = signing.publish_due(project_id=project_id)
+    # Relay publishing is sync network I/O (nostr-sdk) -- run off the loop.
+    results = await run_in_threadpool(signing.publish_due, project_id=project_id)
     safe_results = [
         r
         for r in results

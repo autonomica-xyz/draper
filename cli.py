@@ -10,12 +10,12 @@ Usage:
     draper project add <name> [--typefully-key KEY]
     draper project switch <name>
     draper project config [--set KEY=VALUE]
-    
+
     draper generate [--count N] [--platform twitter|linkedin|both]
     draper status
     draper review [--web] [--port PORT]
     draper schedule
-    
+
     draper config
 """
 
@@ -38,6 +38,7 @@ def get_data_dir() -> Path:
 def get_project_manager():
     """Get project manager instance"""
     from projects import ProjectManager
+
     return ProjectManager(data_dir=str(get_data_dir()))
 
 
@@ -56,6 +57,7 @@ def show_current_project():
 # =============================================================================
 # Project Commands
 # =============================================================================
+
 
 def cmd_project_list(args):
     """List all projects"""
@@ -95,7 +97,7 @@ def cmd_project_add(args):
             name=args.name,
             description=args.description or "",
             typefully_api_key=args.typefully_key,
-            platforms=args.platforms.split(",") if args.platforms else ["twitter", "linkedin"]
+            platforms=args.platforms.split(",") if args.platforms else ["twitter", "linkedin"],
         )
 
         print(f"\n✅ Created project: {project.name}")
@@ -217,6 +219,7 @@ def cmd_project_delete(args):
 # Content Commands
 # =============================================================================
 
+
 def cmd_generate(args):
     """Generate new content for current project"""
     pm = get_project_manager()
@@ -252,9 +255,7 @@ def cmd_generate(args):
             return 1
 
         result = generator.generate_batch(
-            count=args.count,
-            platforms=platforms,
-            pillars=project.config.pillars
+            count=args.count, platforms=platforms, pillars=project.config.pillars
         )
 
         posts = result.get("posts", [])
@@ -273,6 +274,7 @@ def cmd_generate(args):
     except Exception as e:
         print(f"❌ Generation failed: {e}")
         import traceback
+
         traceback.print_exc()
         return 1
 
@@ -296,11 +298,14 @@ def cmd_status(args):
         for p in projects:
             project_data_dir = pm.get_project_data_dir(p.project_id)
             from feedback import FeedbackManager
+
             feedback = FeedbackManager(data_dir=str(project_data_dir))
             stats = feedback.get_stats()
 
             print(f"\n📁 {p.name}")
-            print(f"   Pending: {stats['pending']}  Approved: {stats['approved']}  Scheduled: {stats['scheduled']}")
+            print(
+                f"   Pending: {stats['pending']}  Approved: {stats['approved']}  Scheduled: {stats['scheduled']}"
+            )
 
         print("\n" + "=" * 50)
         return 0
@@ -308,6 +313,7 @@ def cmd_status(args):
     # Show current project status
     project_data_dir = pm.get_project_data_dir(project.project_id)
     from feedback import FeedbackManager
+
     feedback = FeedbackManager(data_dir=str(project_data_dir))
 
     pending = feedback.get_pending_reviews()
@@ -365,12 +371,17 @@ def cmd_review(args):
         env = os.environ.copy()
         env["DRAPER_PROJECT_ID"] = project.project_id
 
-        subprocess.run([
-            sys.executable,
-            "-m", "dashboard.unified_dashboard",
-            "--run-server",
-            "--port", str(args.port)
-        ], env=env)
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "dashboard.unified_dashboard",
+                "--run-server",
+                "--port",
+                str(args.port),
+            ],
+            env=env,
+        )
     else:
         # CLI review
         project_data_dir = pm.get_project_data_dir(project.project_id)
@@ -413,10 +424,10 @@ def cmd_review(args):
             if content_project != project.name:
                 print(f"⚠️  WARNING: Content from different project: {content_project}")
 
-            print(f"{'='*60}")
+            print(f"{'=' * 60}")
             print(f"[{i}] {post.get('platform', '?').upper()} - {post.get('pillar', '')}")
             print(f"    Topic: {post.get('topic', 'Untitled')}")
-            print(f"{'='*60}")
+            print(f"{'=' * 60}")
             print(post.get("content", "")[:500])
             if len(post.get("content", "")) > 500:
                 print("...")
@@ -477,6 +488,7 @@ def cmd_schedule(args):
 
     project_data_dir = pm.get_project_data_dir(project.project_id)
     from feedback import FeedbackManager
+
     feedback = FeedbackManager(data_dir=str(project_data_dir))
 
     approved = feedback.get_approved()
@@ -521,7 +533,7 @@ def cmd_schedule(args):
                 result = client.create_and_schedule(
                     content=content,
                     social_set_id=social_set_id,
-                    share_on_linkedin=platform == "linkedin"
+                    share_on_linkedin=platform == "linkedin",
                 )
 
                 print(f"   ✅ [{platform}] {post.get('topic', 'Untitled')[:40]}")
@@ -539,6 +551,7 @@ def cmd_schedule(args):
     except Exception as e:
         print(f"❌ Scheduling failed: {e}")
         import traceback
+
         traceback.print_exc()
         return 1
 
@@ -578,6 +591,7 @@ def cmd_migrate(args):
 def cmd_scheduler_tick(args):
     """Enqueue generate_content jobs for projects whose schedule is due."""
     from dotenv import load_dotenv
+
     load_dotenv()
     from dashboard.app_container import AppContainer
     from services.scheduler_producer import SchedulerProducer
@@ -606,9 +620,44 @@ def cmd_scheduler_tick(args):
     return 0
 
 
+def cmd_analytics_sync(args):
+    """Enqueue sync_analytics jobs for every project with a Typefully set."""
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    from data.sqlite_store import SQLiteStore
+    from services.job_queue import JobQueueService
+
+    data_dir = Path(args.data_dir) if args.data_dir else get_data_dir()
+    store = SQLiteStore(str(data_dir))
+    queue = JobQueueService(store)
+    wanted = getattr(args, "project", None)
+    enqueued, skipped = [], []
+    for record in store.list_project_records():
+        pid = record.get("project_id")
+        if wanted and wanted not in (pid, record.get("slug"), record.get("name")):
+            continue
+        config = record.get("config") or {}
+        has_set = any(
+            str(config.get(field) or "").strip()
+            for field in ("twitter_social_set_id", "linkedin_social_set_id")
+        )
+        if not has_set:
+            skipped.append(pid)
+            continue
+        if args.dry_run:
+            enqueued.append({"project_id": pid, "job_id": "dry-run"})
+            continue
+        job = queue.enqueue("sync_analytics", project_id=pid, payload={"project_id": pid})
+        enqueued.append({"project_id": pid, "job_id": job["job_id"]})
+    print(json.dumps({"enqueued": enqueued, "skipped_no_social_set": skipped}))
+    return 0
+
+
 def cmd_idea_mining_tick(args):
     """Enqueue mine_ideas jobs for projects with idea_mining.enabled."""
     from dotenv import load_dotenv
+
     load_dotenv()
     from dashboard.app_container import AppContainer
     from services.idea_mining_producer import IdeaMiningProducer
@@ -632,7 +681,11 @@ def cmd_idea_mining_tick(args):
             result = producer.tick(force_project_id=force)
         finally:
             container.job_queue.enqueue = original
-        print(json.dumps({"dry_run": True, "would_enqueue": result["enqueued"], **result}, default=str))
+        print(
+            json.dumps(
+                {"dry_run": True, "would_enqueue": result["enqueued"], **result}, default=str
+            )
+        )
         return 0
 
     result = producer.tick(force_project_id=force)
@@ -643,6 +696,7 @@ def cmd_idea_mining_tick(args):
 def cmd_idea_mining_enable(args):
     """Enable idea_mining on a project config (idempotent)."""
     from dotenv import load_dotenv
+
     load_dotenv()
     from dashboard.app_container import AppContainer
     from services.idea_mining_producer import resolve_idea_mining_config
@@ -699,6 +753,7 @@ def cmd_idea_mining_enable(args):
 def cmd_jobs_recover(args):
     """Mark stuck (long-running) jobs as failed so they can be re-enqueued."""
     from dotenv import load_dotenv
+
     load_dotenv()
     from dashboard.app_container import AppContainer
 
@@ -711,10 +766,7 @@ def cmd_jobs_recover(args):
     recovered = container.job_queue.recover_stuck(threshold_minutes=threshold)
     print(f"Recovered {len(recovered)} stuck job(s) (threshold: {threshold} min).")
     for job in recovered:
-        print(
-            f"  - {job.get('job_id')} [{job.get('kind')}] "
-            f"started_at={job.get('started_at')}"
-        )
+        print(f"  - {job.get('job_id')} [{job.get('kind')}] started_at={job.get('started_at')}")
     return 0
 
 
@@ -761,6 +813,7 @@ def cmd_config(args):
 # =============================================================================
 # Idea Lab CLI helpers
 # =============================================================================
+
 
 def _get_idea_lab():
     """Construct an IdeaLabService from the project manager's store."""
@@ -818,7 +871,9 @@ def cmd_ideas_material_list(args):
     print("-" * 68)
     for m in materials:
         d = m.to_dict() if hasattr(m, "to_dict") else m
-        print(f"{d.get('material_id', ''):<20} {d.get('material_type', ''):<8} {(d.get('title') or '')[:40]:<40}")
+        print(
+            f"{d.get('material_id', ''):<20} {d.get('material_type', ''):<8} {(d.get('title') or '')[:40]:<40}"
+        )
     print(f"\nTotal: {len(materials)}")
     return 0
 
@@ -882,7 +937,9 @@ def cmd_ideas_idea_list(args):
     print("-" * 85)
     for idea in ideas:
         d = idea.to_dict() if hasattr(idea, "to_dict") else idea
-        print(f"{d.get('idea_id', ''):<20} {d.get('status', ''):<10} {d.get('content_pillar', ''):<15} {(d.get('title') or '')[:40]:<40}")
+        print(
+            f"{d.get('idea_id', ''):<20} {d.get('status', ''):<10} {d.get('content_pillar', ''):<15} {(d.get('title') or '')[:40]:<40}"
+        )
     print(f"\nTotal: {len(ideas)}")
     return 0
 
@@ -950,20 +1007,364 @@ def cmd_ideas_idea_delete(args):
 
 def cmd_ideas_mine(args):
     """Enqueue mine_ideas for a project (uses idea-mining producer with --force)."""
+
     class _Args:
         data_dir = getattr(args, "data_dir", None)
         dry_run = False
         force_project = getattr(args, "project_id", None)
+
     if not _Args.force_project:
         print("Error: --project-id is required")
         return 1
     return cmd_idea_mining_tick(_Args())
 
 
+def cmd_mine_feedback(args):
+    """Mine review feedback_history into learning_patterns (+ optional brand_voice)."""
+    import json
+    from data.sqlite_store import SQLiteStore
+    from learning.feedback_miner import FeedbackMiner
+    from services.job_queue import JobQueueService
+    from services.project_service import ProjectService
+
+    data_dir = Path(args.data_dir) if getattr(args, "data_dir", None) else get_data_dir()
+    store = SQLiteStore(data_dir=str(data_dir))
+    pm = ProjectService(data_dir=str(data_dir))
+    project_ref = getattr(args, "project", None) or getattr(args, "project_id", None)
+    if not project_ref:
+        print("Error: --project is required")
+        return 1
+    project = _resolve_project_ref(pm, store, project_ref)
+    if project is None:
+        print(f"Error: project not found: {project_ref}")
+        return 1
+    project_id = getattr(project, "project_id", None) or project.get("project_id")
+    update_bv = bool(getattr(args, "update_brand_voice", False))
+    enqueue = bool(getattr(args, "enqueue", False))
+
+    if enqueue:
+        queue = JobQueueService(store)
+        job = queue.enqueue(
+            "mine_feedback_learning",
+            project_id=project_id,
+            payload={"project_id": project_id, "update_brand_voice": update_bv},
+        )
+        print(
+            json.dumps(
+                {
+                    "success": True,
+                    "mode": "queued",
+                    "job_id": job.get("job_id"),
+                    "project_id": project_id,
+                    "update_brand_voice": update_bv,
+                },
+                default=str,
+            )
+        )
+        return 0
+
+    miner = FeedbackMiner(store=store, project_manager=pm, data_dir=str(data_dir))
+    result = miner.mine(project_id=project_id, update_brand_voice=update_bv)
+    print(json.dumps(result, default=str, indent=2))
+    return 0
+
+
+def _resolve_project_ref(pm, store, target: str):
+    """Resolve project by id, slug, or name."""
+    project = pm.get_project(target)
+    if project is None:
+        getter = getattr(pm, "get_project_by_slug", None)
+        if callable(getter):
+            project = getter(target)
+    if project is None:
+        record = None
+        by_slug = getattr(store, "get_project_record_by_slug", None)
+        if callable(by_slug):
+            record = by_slug(target)
+        if record is None:
+            by_name = getattr(store, "get_project_record_by_name", None)
+            if callable(by_name):
+                record = by_name(target)
+        if record:
+            project = pm.get_project(record["project_id"])
+    if project is None:
+        getter = getattr(pm, "get_project_by_name", None)
+        if callable(getter):
+            project = getter(target)
+    return project
+
+
+# =============================================================================
+# Reply Commands (replies as a growth lever)
+# =============================================================================
+
+
+def _reply_stack(data_dir):
+    """Build the reply service stack for CLI use."""
+    from data.sqlite_store import SQLiteStore
+    from feedback.manager import FeedbackManager
+    from services.project_context import ProjectContextService
+    from services.project_service import ProjectService
+    from services.publishing_service import ProjectPublishingService
+    from services.reply_service import ReplyService
+    from services.review_workflow_service import ReviewWorkflowService
+
+    store = SQLiteStore(data_dir=str(data_dir))
+    pm = ProjectService(data_dir=str(data_dir))
+    fm = FeedbackManager(data_dir=str(data_dir))
+    ctx = ProjectContextService(pm)
+    pub = ProjectPublishingService(pm, data_dir=str(data_dir), project_context=ctx)
+    rw = ReviewWorkflowService(fm, ctx, pub)
+    service = ReplyService(fm, review_workflow=rw, project_manager=pm, store=store)
+    return store, pm, fm, service
+
+
+def cmd_replies(args):
+    """Reply pipeline commands: list / create / import-targets / import-feedback."""
+    import json
+
+    data_dir = Path(args.data_dir) if getattr(args, "data_dir", None) else get_data_dir()
+    store, pm, fm, service = _reply_stack(data_dir)
+
+    project_ref = getattr(args, "project", None)
+    project_id = None
+    if project_ref:
+        project = _resolve_project_ref(pm, store, project_ref)
+        if project is None:
+            print(f"Error: project not found: {project_ref}")
+            return 1
+        project_id = getattr(project, "project_id", None)
+    else:
+        current = pm.get_current_project()
+        project_id = getattr(current, "project_id", None) if current else None
+        if not project_id:
+            print("Error: no project selected (pass --project)")
+            return 1
+
+    sub = getattr(args, "replies_command", "list")
+
+    if sub == "list":
+        result = service.list_replies(
+            project_id,
+            status=getattr(args, "status", None),
+            limit=int(getattr(args, "limit", 20) or 20),
+        )
+        print(json.dumps(result, default=str, indent=2))
+        return 0
+
+    if sub == "create":
+        result = service.create_reply(
+            project_id,
+            args.content,
+            args.reply_to_url,
+            reply_target_author=getattr(args, "author", "") or "",
+            channel="CLI",
+        )
+        print(json.dumps(result, default=str, indent=2))
+        return 0 if result.get("success") else 1
+
+    if sub == "import-targets":
+        from services.reply_import import import_reply_targets
+
+        label = f"import:{Path(args.path).name}"
+        result = import_reply_targets(store, project_id, args.path, source_label=label)
+        print(json.dumps({"success": True, **result}))
+        return 0
+
+    if sub == "import-feedback":
+        from services.reply_import import import_feedback_log
+
+        result = import_feedback_log(fm, store, project_id, args.path)
+        print(json.dumps({"success": True, **result}))
+        return 0
+
+    print(f"Error: unknown replies subcommand: {sub}")
+    return 1
+
+
+def cmd_digest(args):
+    """Print (and optionally post) the approval digest."""
+    import json
+
+    from data.sqlite_store import SQLiteStore
+    from services.approval_digest import ApprovalDigestService
+    from services.project_service import ProjectService
+
+    data_dir = Path(args.data_dir) if getattr(args, "data_dir", None) else get_data_dir()
+    store = SQLiteStore(data_dir=str(data_dir))
+    pm = ProjectService(data_dir=str(data_dir))
+    service = ApprovalDigestService(project_manager=pm, store=store)
+
+    project_ids = None
+    project_ref = getattr(args, "project", None)
+    if project_ref:
+        project = _resolve_project_ref(pm, store, project_ref)
+        if project is None:
+            print(f"Error: project not found: {project_ref}")
+            return 1
+        project_ids = [getattr(project, "project_id", None)]
+
+    digest = service.build_digest(project_ids=project_ids)
+    if getattr(args, "json", False):
+        print(json.dumps(digest, default=str, indent=2))
+    else:
+        print(service.format_text(digest))
+
+    if getattr(args, "post", False):
+        posted = service.post_to_webhook(digest)
+        print(json.dumps({"webhook": posted}))
+        if not posted.get("posted"):
+            return 1
+    return 0
+
+
+def cmd_unstick(args):
+    """Admin: reconcile reviews stuck in 'scheduled' (dry-run by default)."""
+    import json
+
+    from data.sqlite_store import SQLiteStore
+    from feedback.manager import FeedbackManager
+    from services.scheduled_reconciler import ScheduledReviewReconciler
+    from services.project_service import ProjectService
+
+    data_dir = Path(args.data_dir) if getattr(args, "data_dir", None) else get_data_dir()
+    store = SQLiteStore(data_dir=str(data_dir))
+    pm = ProjectService(data_dir=str(data_dir))
+    fm = FeedbackManager(data_dir=str(data_dir))
+    reconciler = ScheduledReviewReconciler(feedback_manager=fm, project_manager=pm, store=store)
+
+    project_id = None
+    project_ref = getattr(args, "project", None)
+    if project_ref:
+        project = _resolve_project_ref(pm, store, project_ref)
+        if project is None:
+            print(f"Error: project not found: {project_ref}")
+            return 1
+        project_id = getattr(project, "project_id", None)
+
+    result = reconciler.reconcile(
+        project_id=project_id, dry_run=not bool(getattr(args, "apply", False))
+    )
+    print(json.dumps(result, default=str, indent=2))
+    if result.get("errors"):
+        return 1
+    return 0
+
+
+def cmd_tokens_create(args):
+    """Mint a project-scoped access token (optionally MCP + ideas scope)."""
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    from data.sqlite_store import SQLiteStore
+    from services.access_control import normalize_mcp_scope, normalize_role
+    from services.project_service import ProjectService
+
+    data_dir = Path(args.data_dir) if getattr(args, "data_dir", None) else get_data_dir()
+    store = SQLiteStore(data_dir=str(data_dir))
+    pm = ProjectService(data_dir=str(data_dir))
+    project = _resolve_project_ref(pm, store, args.project)
+    if not project:
+        print(json.dumps({"success": False, "error": f"project not found: {args.project}"}))
+        return 1
+
+    role = normalize_role(args.role)
+    scope = normalize_mcp_scope(args.scope)
+    mcp_enabled = bool(args.mcp)
+    if scope in {"ideas", "draft-only"} and not mcp_enabled:
+        print(
+            json.dumps(
+                {
+                    "success": False,
+                    "error": f"{scope} scope requires --mcp (MCP must be enabled on the token)",
+                }
+            )
+        )
+        return 1
+
+    label = (args.label or f"{project.project_id} {role} mcp:{scope}").strip()
+    record = store.create_access_token(
+        label=label,
+        project_roles={project.project_id: role},
+        mcp_enabled=mcp_enabled,
+        mcp_scope=scope,
+    )
+    # Ensure project MCP is enabled so the token can call tools.
+    if mcp_enabled:
+        cfg = store.get_project_mcp_config(project.project_id)
+        if not cfg.get("enabled"):
+            store.set_project_mcp_config(
+                project.project_id,
+                {
+                    "enabled": True,
+                    "allowed_tools": cfg.get("allowed_tools") or [],
+                    "max_role": cfg.get("max_role") or "editor",
+                },
+            )
+
+    print(
+        json.dumps(
+            {
+                "success": True,
+                "token_id": record["token_id"],
+                "label": record["label"],
+                "project_id": project.project_id,
+                "role": role,
+                "mcp_enabled": mcp_enabled,
+                "mcp_scope": record.get("mcp_scope", scope),
+                "token": record["token"],
+                "note": "Store the token now; it is shown only once.",
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_tokens_list(args):
+    """List non-revoked access tokens for a project (no raw secrets)."""
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    from data.sqlite_store import SQLiteStore
+    from services.project_service import ProjectService
+
+    data_dir = Path(args.data_dir) if getattr(args, "data_dir", None) else get_data_dir()
+    store = SQLiteStore(data_dir=str(data_dir))
+    pm = ProjectService(data_dir=str(data_dir))
+    project = _resolve_project_ref(pm, store, args.project)
+    if not project:
+        print(json.dumps({"success": False, "error": f"project not found: {args.project}"}))
+        return 1
+    tokens = [
+        {k: v for k, v in token.items() if k != "token"}
+        for token in store.list_access_tokens(project_id=project.project_id)
+        if not token.get("revoked_at")
+    ]
+    print(
+        json.dumps({"success": True, "project_id": project.project_id, "tokens": tokens}, indent=2)
+    )
+    return 0
+
+
+def cmd_tokens_revoke(args):
+    """Revoke an access token by id."""
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    from data.sqlite_store import SQLiteStore
+
+    data_dir = Path(args.data_dir) if getattr(args, "data_dir", None) else get_data_dir()
+    store = SQLiteStore(data_dir=str(data_dir))
+    ok = store.revoke_access_token(args.token_id)
+    print(json.dumps({"success": bool(ok), "token_id": args.token_id}))
+    return 0 if ok else 1
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="draper",
-        description="AI-powered marketing content pipeline with multi-project support"
+        description="AI-powered marketing content pipeline with multi-project support",
     )
 
     subparsers = parser.add_subparsers(dest="command", help="Commands")
@@ -981,8 +1382,9 @@ def main():
     project_add.add_argument("name", help="Project name")
     project_add.add_argument("-d", "--description", help="Project description")
     project_add.add_argument("-t", "--typefully-key", help="Typefully API key")
-    project_add.add_argument("-p", "--platforms", default="twitter,linkedin",
-                            help="Platforms (comma-separated)")
+    project_add.add_argument(
+        "-p", "--platforms", default="twitter,linkedin", help="Platforms (comma-separated)"
+    )
     project_add.set_defaults(func=cmd_project_add)
 
     # project switch
@@ -1004,8 +1406,13 @@ def main():
     # generate
     gen_parser = subparsers.add_parser("generate", help="Generate content for current project")
     gen_parser.add_argument("-n", "--count", type=int, default=5, help="Number of posts")
-    gen_parser.add_argument("-p", "--platform", choices=["twitter", "linkedin", "both"],
-                           default="both", help="Target platform")
+    gen_parser.add_argument(
+        "-p",
+        "--platform",
+        choices=["twitter", "linkedin", "both"],
+        default="both",
+        help="Target platform",
+    )
     gen_parser.set_defaults(func=cmd_generate)
 
     # status
@@ -1034,6 +1441,18 @@ def main():
     )
     scheduler_tick_cmd.set_defaults(func=cmd_scheduler_tick)
 
+    # analytics (Typefully post registry + metrics)
+    analytics_parser = subparsers.add_parser("analytics", help="Analytics commands")
+    analytics_sub = analytics_parser.add_subparsers(dest="analytics_command")
+    analytics_sync = analytics_sub.add_parser(
+        "sync", help="Enqueue sync_analytics jobs for projects with a Typefully set"
+    )
+    analytics_sync.add_argument("--data-dir", help="Data directory")
+    analytics_sync.add_argument("--project", help="Only this project id, slug, or name")
+    analytics_sync.add_argument(
+        "--dry-run", action="store_true", help="Print what would be enqueued"
+    )
+    analytics_sync.set_defaults(func=cmd_analytics_sync)
 
     # idea-mining (autonomic Idea Lab)
     idea_mining_parser = subparsers.add_parser(
@@ -1079,15 +1498,17 @@ def main():
     jobs_recover.set_defaults(func=cmd_jobs_recover)
 
     # migrate
-    migrate_parser = subparsers.add_parser(
-        "migrate", help="Import legacy JSON data into SQLite"
-    )
+    migrate_parser = subparsers.add_parser("migrate", help="Import legacy JSON data into SQLite")
     migrate_parser.add_argument(
-        "--dry-run", action="store_true", dest="dry_run",
+        "--dry-run",
+        action="store_true",
+        dest="dry_run",
         help="Preview import without writing to the database",
     )
     migrate_parser.add_argument(
-        "--data-dir", type=str, default=None,
+        "--data-dir",
+        type=str,
+        default=None,
         help="Path to data directory (default: data/)",
     )
     migrate_parser.set_defaults(func=cmd_migrate)
@@ -1097,7 +1518,9 @@ def main():
     config_parser.set_defaults(func=cmd_config)
 
     # ---- ideas subparser ----
-    ideas_parser = subparsers.add_parser("ideas", help="Idea Lab: manage source materials and content ideas")
+    ideas_parser = subparsers.add_parser(
+        "ideas", help="Idea Lab: manage source materials and content ideas"
+    )
     ideas_sub = ideas_parser.add_subparsers(dest="ideas_command")
 
     # -- ideas material --
@@ -1173,6 +1596,131 @@ def main():
     ideas_mine.add_argument("--project-id", help="Project ID")
     ideas_mine.set_defaults(func=cmd_ideas_mine)
 
+    mine_feedback = subparsers.add_parser(
+        "mine-feedback",
+        help="Mine review feedback_history into learning_patterns (self-learning)",
+    )
+    mine_feedback.add_argument("--project", required=True, help="Project id, slug, or name")
+    mine_feedback.add_argument(
+        "--update-brand-voice",
+        action="store_true",
+        help="Merge auto learned section into brand_voice (default: off)",
+    )
+    mine_feedback.add_argument(
+        "--enqueue",
+        action="store_true",
+        help="Enqueue mine_feedback_learning worker job instead of running sync",
+    )
+    mine_feedback.add_argument("--data-dir", help="Data directory")
+    mine_feedback.set_defaults(func=cmd_mine_feedback)
+
+    # replies (replies as a growth lever)
+    replies_parser = subparsers.add_parser(
+        "replies", help="Reply pipeline: list, create, import targets/feedback"
+    )
+    replies_sub = replies_parser.add_subparsers(dest="replies_command")
+
+    replies_list = replies_sub.add_parser("list", help="List reply drafts")
+    replies_list.add_argument("--project", help="Project id, slug, or name")
+    replies_list.add_argument("--status", help="Filter by status")
+    replies_list.add_argument("--limit", type=int, default=20, help="Max items")
+    replies_list.add_argument("--data-dir", help="Data directory")
+    replies_list.set_defaults(func=cmd_replies)
+
+    replies_create = replies_sub.add_parser("create", help="Create a reply draft")
+    replies_create.add_argument("reply_to_url", help="URL of the post to reply to")
+    replies_create.add_argument("content", help="Reply text")
+    replies_create.add_argument("--author", default="", help="Target author handle")
+    replies_create.add_argument("--project", help="Project id, slug, or name")
+    replies_create.add_argument("--data-dir", help="Data directory")
+    replies_create.set_defaults(func=cmd_replies)
+
+    replies_import_targets = replies_sub.add_parser(
+        "import-targets", help="Import a reply-target list (JSON path)"
+    )
+    replies_import_targets.add_argument("path", help="Path to JSON target list")
+    replies_import_targets.add_argument("--project", help="Project id, slug, or name")
+    replies_import_targets.add_argument("--data-dir", help="Data directory")
+    replies_import_targets.set_defaults(func=cmd_replies)
+
+    replies_import_feedback = replies_sub.add_parser(
+        "import-feedback", help="Import a reply feedback log (JSON/JSONL path)"
+    )
+    replies_import_feedback.add_argument("path", help="Path to feedback log")
+    replies_import_feedback.add_argument("--project", help="Project id, slug, or name")
+    replies_import_feedback.add_argument("--data-dir", help="Data directory")
+    replies_import_feedback.set_defaults(func=cmd_replies)
+
+    # approval digest
+    digest_parser = subparsers.add_parser(
+        "digest", help="Show pending replies/posts per project (approval digest)"
+    )
+    digest_parser.add_argument("--project", help="Restrict to one project")
+    digest_parser.add_argument("--json", action="store_true", help="Print JSON")
+    digest_parser.add_argument(
+        "--post",
+        action="store_true",
+        help="Also POST to DRAPER_DIGEST_WEBHOOK_URL (no-op when unset)",
+    )
+    digest_parser.add_argument("--data-dir", help="Data directory")
+    digest_parser.set_defaults(func=cmd_digest)
+
+    # admin unstick for scheduled reviews
+    unstick_parser = subparsers.add_parser(
+        "unstick", help="Reconcile reviews stuck in 'scheduled' (dry-run by default)"
+    )
+    unstick_parser.add_argument("--project", help="Restrict to one project")
+    unstick_parser.add_argument(
+        "--apply", action="store_true", help="Apply planned actions (default: dry-run)"
+    )
+    unstick_parser.add_argument("--data-dir", help="Data directory")
+    unstick_parser.set_defaults(func=cmd_unstick)
+
+    # tokens (project-scoped access / MCP)
+    tokens_parser = subparsers.add_parser(
+        "tokens", help="Create and manage project access / MCP tokens"
+    )
+    tokens_sub = tokens_parser.add_subparsers(dest="tokens_command")
+    tokens_create = tokens_sub.add_parser(
+        "create", help="Create a project-scoped token (optionally MCP ideas scope)"
+    )
+    tokens_create.add_argument("--project", required=True, help="Project id, slug, or name")
+    tokens_create.add_argument(
+        "--role", default="editor", help="viewer|editor|publisher|owner (default editor)"
+    )
+    tokens_create.add_argument(
+        "--scope",
+        default="full",
+        choices=["full", "ideas", "draft-only"],
+        help="MCP tool surface: full (default), ideas-only, or draft-only",
+    )
+    tokens_create.add_argument(
+        "--mcp",
+        dest="mcp",
+        action="store_true",
+        default=True,
+        help="Enable MCP on the token (default: true)",
+    )
+    tokens_create.add_argument(
+        "--no-mcp",
+        dest="mcp",
+        action="store_false",
+        help="Disable MCP on the token",
+    )
+    tokens_create.add_argument("--label", help="Human label for the token")
+    tokens_create.add_argument("--data-dir", help="Data directory")
+    tokens_create.set_defaults(func=cmd_tokens_create)
+
+    tokens_list = tokens_sub.add_parser("list", help="List tokens for a project")
+    tokens_list.add_argument("--project", required=True, help="Project id, slug, or name")
+    tokens_list.add_argument("--data-dir", help="Data directory")
+    tokens_list.set_defaults(func=cmd_tokens_list)
+
+    tokens_revoke = tokens_sub.add_parser("revoke", help="Revoke a token by id")
+    tokens_revoke.add_argument("token_id", help="Token id (tok_...)")
+    tokens_revoke.add_argument("--data-dir", help="Data directory")
+    tokens_revoke.set_defaults(func=cmd_tokens_revoke)
+
     args = parser.parse_args()
 
     if args.command is None:
@@ -1187,12 +1735,23 @@ def main():
         ideas_parser.print_help()
         return 0
 
+    if args.command == "replies" and not hasattr(args, "func"):
+        replies_parser.print_help()
+        return 0
+
     if args.command == "scheduler" and not hasattr(args, "func"):
         scheduler_parser.print_help()
+    if args.command == "analytics" and not hasattr(args, "func"):
+        analytics_parser.print_help()
+        return 0
     if args.command == "idea-mining" and not hasattr(args, "func"):
         idea_mining_parser.print_help()
         return 0
         return 0
+        return 0
+
+    if args.command == "tokens" and not hasattr(args, "func"):
+        tokens_parser.print_help()
         return 0
 
     if args.command == "jobs" and not hasattr(args, "func"):

@@ -15,7 +15,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict
 
-from analytics.typefully_analytics import _read_analytics
+from analytics.typefully_analytics import _numeric, _read_analytics
 
 
 def _get_typefully_analytics(data_dir: Any, store: Any = None) -> Dict:
@@ -27,14 +27,21 @@ def _get_typefully_analytics(data_dir: Any, store: Any = None) -> Dict:
 
     posts = list(metrics_data.values())
 
-    total_impressions = sum(p.get("metrics", {}).get("impressions", 0) for p in posts)
-    total_likes = sum(p.get("metrics", {}).get("likes", 0) for p in posts)
-    total_retweets = sum(p.get("metrics", {}).get("retweets", 0) for p in posts)
+    # Metric snapshots can contain explicit nulls where dict.get()'s default
+    # does not apply; coerce every value through _numeric (see PRs #28/#29).
+    total_impressions = sum(
+        _numeric((p.get("metrics") or {}).get("impressions")) for p in posts
+    )
+    total_likes = sum(_numeric((p.get("metrics") or {}).get("likes")) for p in posts)
+    total_retweets = sum(
+        _numeric((p.get("metrics") or {}).get("retweets")) for p in posts
+    )
 
     avg_engagement = 0
     if posts:
         engagement_rates = [
-            p.get("calculated_metrics", {}).get("engagement_rate", 0) for p in posts
+            _numeric((p.get("calculated_metrics") or {}).get("engagement_rate"))
+            for p in posts
         ]
         avg_engagement = (
             round(sum(engagement_rates) / len(engagement_rates), 2) if engagement_rates else 0
@@ -42,7 +49,9 @@ def _get_typefully_analytics(data_dir: Any, store: Any = None) -> Dict:
 
     top_posts = sorted(
         posts,
-        key=lambda x: x.get("calculated_metrics", {}).get("engagement_rate", 0),
+        key=lambda x: _numeric(
+            (x.get("calculated_metrics") or {}).get("engagement_rate")
+        ),
         reverse=True,
     )[:10]
 

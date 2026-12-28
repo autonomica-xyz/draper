@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Query, Request
+from starlette.concurrency import run_in_threadpool
 
 from dashboard.dependencies import get_store
 from dashboard.middleware.auth import _request_principal
@@ -47,7 +48,8 @@ async def api_list_events(
             "success": False,
             "error": "Forbidden",
         }
-    items = store.list_events(
+    items = await run_in_threadpool(
+        store.list_events,
         category=category,
         since=since,
         project_id=effective_project,

@@ -2256,7 +2256,7 @@
                 </div>
 
                 <div class="actions">
-                    <form method="GET" action="/sync-analytics">
+                    <form method="POST" action="/sync-analytics" onsubmit="return prepareSyncAnalyticsSubmit(event)">
                         <button type="submit" class="btn-primary">Sync Analytics</button>
                     </form>
                 </div>
@@ -2264,6 +2264,9 @@
                 <div class="empty-state">
                     <h3>No analytics data yet</h3>
                     <p>Sync your analytics to get started.</p>
+                    <form method="POST" action="/sync-analytics" onsubmit="return prepareSyncAnalyticsSubmit(event)">
+                        <button type="submit" class="btn-primary">Sync Analytics</button>
+                    </form>
                 </div>
                 {% endif %}
             {% endif %}
@@ -2449,6 +2452,28 @@
             }
             return _origFetch.call(this, input, init);
         };
+
+        // ===== Sync Analytics form (CSRF) =====
+        // Static forms cannot carry a server-rendered csrf_token, so on the
+        // first submit we fetch the token, inject it as a hidden field, and
+        // submit programmatically (programmatic submit() skips onsubmit).
+        let _syncAnalyticsPending = false;
+        async function prepareSyncAnalyticsSubmit(event) {
+            if (_syncAnalyticsPending) { event.preventDefault(); return false; }
+            _syncAnalyticsPending = true;
+            event.preventDefault();
+            const form = event.target;
+            const csrfToken = await ensureCsrfToken();
+            if (csrfToken) {
+                const csrfInput = document.createElement('input');
+                csrfInput.type = 'hidden';
+                csrfInput.name = 'csrf_token';
+                csrfInput.value = csrfToken;
+                form.appendChild(csrfInput);
+            }
+            form.submit();
+            return false;
+        }
 
         // ===== Collapsible content blocks =====
         // Only clamp posts that are genuinely long (5+ rendered lines);
@@ -2785,6 +2810,23 @@
                         if (btn) { btn.classList.remove('loading'); btn.textContent = 'Generate Ideas'; }
                         return;
                     }
+                    if (data.job_id) {
+                        // Queued: the worker runs the LLM idea generation.
+                        showMessage('materials-message', 'Generating ideas in the background...', 'info');
+                        waitForJob(data.job_id)
+                            .then(function () {
+                                showMessage('materials-message', 'Ideas generated from material.', 'success');
+                                loadSourceMaterials();
+                                loadIdeas();
+                            })
+                            .catch(function (err) {
+                                showMessage('materials-message', 'Idea generation is still running (' + (err.message || 'pending') + ').', 'info');
+                                loadSourceMaterials();
+                                loadIdeas();
+                            });
+                        if (btn) { btn.classList.remove('loading'); btn.textContent = 'Generate Ideas'; }
+                        return;
+                    }
                     showMessage('materials-message', 'Ideas generated from material.', 'success');
                     loadSourceMaterials();
                     loadIdeas();
@@ -2810,12 +2852,41 @@
             })
                 .then(r => r.json())
                 .then(data => {
-                    btn.disabled = false;
-                    btn.textContent = 'Run Mining';
                     if (data.success === false) {
+                        btn.disabled = false;
+                        btn.textContent = 'Run Mining';
                         showMessage('materials-message', data.error || 'Mining failed.', 'error');
                         return;
                     }
+                    if (data.job_id) {
+                        // Queued: enrichment + idea generation run in the worker.
+                        showMessage('materials-message', 'Mining queued. Enriching materials and generating ideas in the background...', 'info');
+                        waitForJob(data.job_id)
+                            .then(function (job) {
+                                btn.disabled = false;
+                                btn.textContent = 'Run Mining';
+                                const generated = (job.result && job.result.count) || 0;
+                                const summary = 'Mining finished. Generated ' + generated + ' new idea' + (generated === 1 ? '' : 's') + '.';
+                                if (resultDiv) {
+                                    resultDiv.innerHTML = '<div class="message success" style="margin:0;">' + escapeHtml(summary) + '</div>';
+                                    resultDiv.style.display = 'block';
+                                }
+                                loadSourceMaterials();
+                                loadIdeas();
+                            })
+                            .catch(function (err) {
+                                btn.disabled = false;
+                                btn.textContent = 'Run Mining';
+                                const summary = 'Mining failed: ' + (err.message || 'unknown error');
+                                if (resultDiv) {
+                                    resultDiv.innerHTML = '<div class="message error" style="margin:0;">' + escapeHtml(summary) + '</div>';
+                                    resultDiv.style.display = 'block';
+                                }
+                            });
+                        return;
+                    }
+                    btn.disabled = false;
+                    btn.textContent = 'Run Mining';
                     const e = data.enrichment || {};
                     const i = data.ideas || {};
                     const summary = 'Enriched ' + (e.enriched || 0) + '/' + (e.total || 0) + ' materials, generated ' + (i.generated || 0) + ' ideas.';
@@ -3105,6 +3176,22 @@
                     // Re-enable approve button on failure
                     const btn = document.getElementById('approve-btn-' + ideaId);
                     if (btn) { btn.disabled = false; btn.style.opacity = ''; }
+                    return;
+                }
+
+                if (newStatus === 'approved' && data.job_id) {
+                    // Queued: content generation runs in the worker.
+                    showMessage('ideas-message', 'Idea approved. Generating content in the background...', 'info');
+                    waitForJob(data.job_id)
+                        .then(function () {
+                            showMessage('ideas-message', 'Content generated and sent to the review pipeline.', 'success');
+                            const activeBtn = document.querySelector('#idea-status-filters .feedback-tag.active');
+                            const currentFilter = activeBtn ? activeBtn.dataset.status : '';
+                            loadIdeas(currentFilter || undefined);
+                        })
+                        .catch(function (err) {
+                            showMessage('ideas-message', 'Content generation is still running (' + (err.message || 'pending') + ').', 'info');
+                        });
                     return;
                 }
 
@@ -3912,6 +3999,47 @@
             }
         }
 
+        // ===== Background job polling (queue-backed generation) =====
+        // Endpoints that enqueue jobs return {success, async, job_id, job};
+        // poll GET /api/jobs/{job_id} until the worker finishes the job.
+        function waitForJob(jobId, opts) {
+            opts = opts || {};
+            const intervalMs = opts.intervalMs || 1500;
+            const timeoutMs = opts.timeoutMs || 300000;
+            const deadline = Date.now() + timeoutMs;
+            return new Promise(function (resolve, reject) {
+                function poll() {
+                    fetch('/api/jobs/' + encodeURIComponent(jobId))
+                        .then(function (r) { return r.json(); })
+                        .then(function (data) {
+                            const job = data && data.job;
+                            if (job && job.status === 'completed') { resolve(job); return; }
+                            if (job && job.status === 'failed') {
+                                reject(new Error(job.error || 'Job failed'));
+                                return;
+                            }
+                            if (job && job.status === 'cancelled') {
+                                reject(new Error('Job cancelled'));
+                                return;
+                            }
+                            if (Date.now() > deadline) {
+                                reject(new Error('Job still queued or running'));
+                                return;
+                            }
+                            setTimeout(poll, intervalMs);
+                        })
+                        .catch(function (err) {
+                            if (Date.now() > deadline) {
+                                reject(err);
+                                return;
+                            }
+                            setTimeout(poll, intervalMs);
+                        });
+                }
+                poll();
+            });
+        }
+
         // ===== Pipeline content generation =====
         async function generateContent(count) {
             const n = count || 5;
@@ -3929,6 +4057,19 @@
                     body: JSON.stringify({ count: n })
                 });
                 const result = await response.json();
+                if (result && result.success && result.job_id) {
+                    // Queued: wait for the worker to finish the generate_content job.
+                    showMessage('pipeline-message', 'Generating ' + n + ' posts in the background...', 'info');
+                    try {
+                        const job = await waitForJob(result.job_id);
+                        const generated = (job.result && job.result.count) || n;
+                        showMessage('pipeline-message', 'Generated ' + generated + ' new posts. Reloading...', 'success');
+                    } catch (jobErr) {
+                        showMessage('pipeline-message', 'Generation is still running in the background (' + (jobErr.message || 'pending') + '). Reload the page later.', 'info');
+                    }
+                    setTimeout(function () { window.location.href = '/?tab=pipeline'; }, 800);
+                    return;
+                }
                 if (result && result.success) {
                     showMessage('pipeline-message', 'Generated ' + (result.count || n) + ' new posts. Reloading...', 'success');
                     setTimeout(function () { window.location.href = '/?tab=pipeline'; }, 800);
@@ -4475,7 +4616,7 @@
                     form.method = 'POST';
                     form.action = feedbackFormAction(reviewId);
 
-                    const fields = {feedback: feedback, tags: tags, channel: channel, scheduled_date: scheduledDate};
+                    const fields = {feedback: feedback, tags: tags, channel: channel, scheduled_date: scheduledDate, publish: 'true', use_next_slot: scheduledDate ? 'false' : 'true'};
                     for (const [name, value] of Object.entries(fields)) {
                         const input = document.createElement('input');
                         input.type = 'hidden';

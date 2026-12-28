@@ -13,7 +13,12 @@ from pathlib import Path
 
 from data.atomic_io import atomic_write_json
 from .analytics_optimizer import AnalyticsOptimizer
-from .typefully_analytics import TypefullyAnalytics, _SNAPSHOT_MISSING, _read_analytics
+from .typefully_analytics import (
+    TypefullyAnalytics,
+    _SNAPSHOT_MISSING,
+    _numeric,
+    _read_analytics,
+)
 
 
 def _read_unified(store: Any, file_path: Path, default: Any) -> Any:
@@ -72,8 +77,14 @@ class UnifiedAnalytics:
             self._store = SQLiteStore(self.data_dir)
         return self._store
 
-    def sync_all_platforms(self) -> Dict:
+    def sync_all_platforms(self, project_id: Optional[str] = None) -> Dict:
         """Sync analytics from all platforms
+
+        Args:
+            project_id: Optional project scope. When given, only that
+                project's Typefully social sets are synced and attributed;
+                when None, all non-deleted projects' configured social sets
+                are synced and attributed via a social-set -> project map.
 
         Returns:
             Dict with sync results from all platforms
@@ -87,10 +98,15 @@ class UnifiedAnalytics:
             "platforms": {}
         }
 
-        # Sync Typefully (Twitter/X)
+        # Sync Typefully (Twitter/X) via v2 social sets
         print("🐦 Syncing Typefully (Twitter/X)...")
+        social_set_ids, social_set_map = self._resolve_typefully_social_sets(project_id)
         typefully_results = (
-            self.typefully.sync_analytics()
+            self.typefully.sync_analytics(
+                project_id=project_id,
+                social_set_ids=social_set_ids,
+                social_set_project_map=social_set_map,
+            )
             if self.typefully
             else {"errors": [self.typefully_error], "posts_collected": 0, "trends_analyzed": False}
         )
@@ -98,6 +114,9 @@ class UnifiedAnalytics:
             "success": len(typefully_results.get("errors", [])) == 0,
             "posts_collected": typefully_results.get("posts_collected", 0),
             "trends_analyzed": typefully_results.get("trends_analyzed", False),
+            "posts_with_metrics": typefully_results.get("posts_with_metrics", 0),
+            "latest_metrics_at": typefully_results.get("latest_metrics_at"),
+            "x_metrics_status": (typefully_results.get("x_metrics") or {}).get("status"),
             "errors": typefully_results.get("errors", [])
         }
 
@@ -133,6 +152,40 @@ class UnifiedAnalytics:
 
         return results
 
+    def _resolve_typefully_social_sets(
+        self, project_id: Optional[str] = None
+    ) -> tuple:
+        """Resolve Typefully social set ids and their project attribution.
+
+        Reads ``twitter_social_set_id`` / ``linkedin_social_set_id`` from
+        project config_json in the SQLite store. When ``project_id`` is given
+        only that project is resolved; otherwise all non-deleted projects.
+
+        Returns:
+            (social_set_ids, social_set_project_map) where the map keys are
+            stringified set ids.
+        """
+        social_set_map: Dict[str, str] = {}
+        try:
+            if project_id:
+                record = self.store.get_project_record(project_id)
+                records = [record] if record else []
+            else:
+                records = self.store.list_project_records()
+        except Exception as exc:
+            print(f"⚠️  Could not resolve project social sets: {exc}")
+            records = []
+
+        for record in records:
+            pid = record.get("project_id")
+            config = record.get("config") or {}
+            for field in ("twitter_social_set_id", "linkedin_social_set_id"):
+                value = config.get(field)
+                if value is not None and str(value).strip():
+                    social_set_map[str(value).strip()] = pid
+
+        return list(social_set_map.keys()), social_set_map
+
     def _create_unified_view(self):
         """Create unified analytics view across platforms"""
         unified = {
@@ -165,12 +218,14 @@ class UnifiedAnalytics:
             # Add to combined metrics
             for post_id, post in typefully_data.items():
                 metrics = post.get("metrics", {})
-                unified["combined_metrics"]["total_impressions"] += metrics.get("impressions", 0)
+                unified["combined_metrics"]["total_impressions"] += _numeric(
+                    metrics.get("impressions")
+                )
                 unified["combined_metrics"]["total_engagement"] += (
-                    metrics.get("likes", 0) +
-                    metrics.get("retweets", 0) +
-                    metrics.get("replies", 0) +
-                    metrics.get("bookmarks", 0)
+                    _numeric(metrics.get("likes")) +
+                    _numeric(metrics.get("retweets")) +
+                    _numeric(metrics.get("replies")) +
+                    _numeric(metrics.get("bookmarks"))
                 )
 
             unified["combined_metrics"]["total_posts"] += len(typefully_data)
@@ -197,7 +252,7 @@ class UnifiedAnalytics:
         count = 0
 
         for post in posts_data.values():
-            er = post.get("calculated_metrics", {}).get("engagement_rate", 0)
+            er = _numeric(post.get("calculated_metrics", {}).get("engagement_rate"))
             if er > 0:
                 total_er += er
                 count += 1
@@ -243,7 +298,7 @@ class UnifiedAnalytics:
             self.store, self.data_dir / "typefully_metrics.json", default={}
         )
         for post_id, post in typefully_data.items():
-            er = post.get("calculated_metrics", {}).get("engagement_rate", 0)
+            er = _numeric(post.get("calculated_metrics", {}).get("engagement_rate"))
             if er >= min_engagement_rate:
                 all_posts.append({
                     "post_id": post_id,
@@ -634,12 +689,12 @@ class UnifiedAnalytics:
         older_posts = sorted_posts[len(recent_posts):]
 
         recent_avg_er = sum(
-            p.get("calculated_metrics", {}).get("engagement_rate", 0)
+            _numeric(p.get("calculated_metrics", {}).get("engagement_rate"))
             for p in recent_posts
         ) / len(recent_posts)
 
         older_avg_er = sum(
-            p.get("calculated_metrics", {}).get("engagement_rate", 0)
+            _numeric(p.get("calculated_metrics", {}).get("engagement_rate"))
             for p in older_posts
         ) / len(older_posts) if older_posts else recent_avg_er
 
@@ -664,7 +719,7 @@ class UnifiedAnalytics:
         pillar_trends = {}
         for post in sorted_posts:
             pillar = post.get("pillar", "unknown")
-            er = post.get("calculated_metrics", {}).get("engagement_rate", 0)
+            er = _numeric(post.get("calculated_metrics", {}).get("engagement_rate"))
 
             if pillar not in pillar_trends:
                 pillar_trends[pillar] = []

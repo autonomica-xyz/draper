@@ -6,8 +6,9 @@ This directory contains the publishing provider abstraction layer that allows Dr
 
 ```
 PublishingManager (Router)
-    ├── TypefullyProvider (Twitter, LinkedIn, Threads, Mastodon)
+    ├── TypefullyProvider (Twitter, LinkedIn, Threads, Mastodon)  [primary]
     ├── LateProvider (13 platforms)
+    ├── PostizProvider (self-hosted multi-platform, OFF by default)
     └── [Future providers...]
 ```
 
@@ -53,12 +54,29 @@ Get your key: https://app.getlate.dev/settings/api
 - Starter: $29/mo (1,000 posts)
 - Growth: $99/mo (10,000 posts)
 
+### 3. Postiz (`postiz_provider.py`) — self-hosted, OFF by default
+
+**Platforms:** everything Typefully does not cover — Reddit, Instagram,
+Facebook, YouTube, TikTok, Pinterest, Telegram, Discord, Google Business,
+Threads, Bluesky, Mastodon, Lemmy, ...
+
+**Features:**
+- Schedule / draft posting (type "now" only on explicit request)
+- Per-project channel mappings with default provider settings
+- Per-post analytics + status reconcile (see `postiz_sync_metrics`)
+- Guardrails, dedicated-instance isolation, and cross-brand channel checks
+
+**OFF by default, twice:** requires BOTH `DRAPER_POSTIZ_ENABLED=1` AND the
+per-project `postiz_enabled` setting. Full setup, env vars
+(`POSTIZ_URL`, `POSTIZ_API_KEY` / `POSTIZ_API_KEY_FILE`), routing table,
+and limitations: **[docs/postiz.md](../docs/postiz.md)**.
+
 ## Quick Setup
 
 Run the interactive setup script:
 
 ```bash
-cd /opt/draper/marketing-pipeline
+cd /opt/draper
 ./scripts/setup-providers.sh
 ```
 

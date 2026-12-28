@@ -1232,13 +1232,30 @@ class TestEmptyContent:
             with unittest.mock.patch("services.idea_lab.httpx.Client") as MockClient:
                 cm = MockClient.return_value
                 client_instance = cm.__enter__.return_value
-                # Return empty content so ZAI reader raises
-                resp = type("Resp", (), {
-                    "status_code": 200,
-                    "json": lambda self: {"jsonrpc": "2.0", "result": {"content": [{"type": "text", "text": ""}]}, "id": 1},
-                    "raise_for_status": lambda self: None,
-                })()
-                client_instance.post.return_value = resp
+
+                class _Resp:
+                    def __init__(self, body, session_id=None):
+                        self.status_code = 200
+                        self._body = body
+                        self.headers = {"Mcp-Session-Id": session_id} if session_id else {}
+
+                    def json(self):
+                        return self._body
+
+                    def raise_for_status(self):
+                        return None
+
+                empty_call = {
+                    "jsonrpc": "2.0",
+                    "result": {"content": [{"type": "text", "text": ""}]},
+                    "id": 2,
+                }
+                # initialize → notification ack → tools/call (empty text)
+                client_instance.post.side_effect = [
+                    _Resp({"jsonrpc": "2.0", "result": {}, "id": 1}, session_id="sess-1"),
+                    _Resp({}),
+                    _Resp(empty_call),
+                ]
                 # LLM still called for tags from empty content_for_tagging
                 with unittest.mock.patch("services.idea_lab.litellm.completion", return_value=_fake_llm_response('["generic"]')):
                     result = service.enrich_source_material(mid)

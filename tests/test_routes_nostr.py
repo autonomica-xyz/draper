@@ -92,6 +92,24 @@ class TestSigningFlow:
         assert data["server_key_configured"] is False
         assert data["relays"]
 
+    def test_quarantined_review_cannot_create_signing_request(
+        self, client, container, review_with_project
+    ):
+        review_id, project_id = review_with_project
+        record = container.feedback_manager._load_review_record(review_id)
+        record["status"] = "quarantined"
+        record["quarantined"] = True
+        container.store.save_review_record(record)
+
+        created = client.post(
+            f"/api/projects/{project_id}/nostr/signing-requests",
+            json={"review_id": review_id},
+        )
+        assert created.status_code == 409
+        assert created.json()["success"] is False
+        stored = container.feedback_manager._load_review_record(review_id)
+        assert stored["status"] == "quarantined"
+
     def test_create_list_and_accept_signature(self, client, container, review_with_project):
         review_id, project_id = review_with_project
 
@@ -247,6 +265,7 @@ class TestApproveCreatesSigningRequest:
                 "tags": "",
                 "channel": "nostr",
                 "scheduled_date": "2030-06-01T12:00",
+                "publish": "true",
                 "csrf_token": csrf,
             },
         )

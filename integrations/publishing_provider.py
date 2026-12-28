@@ -14,6 +14,7 @@ from datetime import datetime
 @dataclass
 class SocialAccount:
     """Represents a connected social media account"""
+
     account_id: str
     platform: str  # "twitter", "linkedin", "instagram", etc.
     handle: str
@@ -25,6 +26,7 @@ class SocialAccount:
 @dataclass
 class PublishRequest:
     """Request to publish content"""
+
     content: str
     platform: str
     account_id: Optional[str] = None
@@ -38,6 +40,22 @@ class PublishRequest:
     # signing request back to the review record).
     review_id: Optional[str] = None
     project_id: Optional[str] = None
+    # Reply context (content_type == "reply"): Typefully v2 accepts a
+    # platform-level ``settings.reply_to_url`` / ``settings.reply_to_id``
+    # that pins the draft to the target post's conversation.
+    # Postiz cannot reply to third-party posts at all; requests carrying
+    # these fields are refused by the Postiz provider before any HTTP call.
+    reply_to_url: Optional[str] = None
+    reply_to_post_id: Optional[str] = None
+    # Quote context (content_type == "quote"): Typefully v2 accepts
+    # ``posts[].quote_post_url`` on the X platform payload.
+    quote_post_url: Optional[str] = None
+    # Postiz extras: follow-up comments / thread parts on our OWN post are
+    # sent as extra ``value`` items; ``provider_settings`` carries optional
+    # per-request overrides merged over the channel-mapping defaults
+    # (e.g. subreddit/title for reddit, board for pinterest).
+    follow_up_items: Optional[List[str]] = None
+    provider_settings: Optional[Dict] = None
 
 
 class PublishStatus(str, Enum):
@@ -57,12 +75,27 @@ class PublishErrorCode(str, Enum):
     RATE_LIMITED = "rate_limited"
     AUTH_FAILED = "auth_failed"
     SIGNING_REQUIRED = "signing_required"
+    # Policy refusal (guardrails / cross-brand channel reuse) -- the request
+    # was well formed but blocked before any provider call.
+    GUARDRAIL_BLOCKED = "guardrail_blocked"
+    GATE_BLOCKED = "gate_blocked"
+    # Typefully/X policy: reply drafts can be created, but scheduling or
+    # publishing replies via the API is blocked.
+    REPLY_PUBLISH_BLOCKED = "reply_publish_blocked"
+    # Feature cannot handle this request shape at all (e.g. Postiz has no
+    # third-party reply support).
+    UNSUPPORTED = "unsupported"
+    # Per-post provider settings are incomplete (e.g. reddit subreddit/title,
+    # pinterest board) -- fail before the API call instead of inventing
+    # required fields.
+    INVALID_SETTINGS = "invalid_settings"
     UNKNOWN = "unknown"
 
 
 @dataclass
 class PublishResult:
     """Result of publish operation"""
+
     success: bool
     post_id: Optional[str] = None
     draft_id: Optional[str] = None
@@ -84,27 +117,27 @@ class PublishResult:
 
 class PublishingProvider(ABC):
     """Abstract base for publishing providers"""
-    
+
     @abstractmethod
     def get_name(self) -> str:
         """Provider name (e.g., 'typefully', 'late')"""
         pass
-    
+
     @abstractmethod
     def is_configured(self) -> bool:
         """Check if provider has valid credentials"""
         pass
-    
+
     @abstractmethod
     def get_accounts(self) -> List[SocialAccount]:
         """Fetch connected social accounts"""
         pass
-    
+
     @abstractmethod
     def publish(self, request: PublishRequest) -> PublishResult:
         """Publish content to a platform"""
         pass
-    
+
     @abstractmethod
     def get_analytics(self, account_id: Optional[str] = None) -> Dict:
         """Fetch analytics data"""
@@ -113,36 +146,36 @@ class PublishingProvider(ABC):
 
 class PublishingManager:
     """Manages multiple publishing providers"""
-    
+
     def __init__(self):
         self.providers: Dict[str, PublishingProvider] = {}
         self._primary_provider: Optional[str] = None
-    
+
     def register_provider(self, provider: PublishingProvider, primary: bool = False):
         """Register a publishing provider"""
         name = provider.get_name()
         self.providers[name] = provider
-        
+
         if primary or not self._primary_provider:
             self._primary_provider = name
-    
+
     def get_provider(self, name: Optional[str] = None) -> Optional[PublishingProvider]:
         """Get provider by name, or primary if not specified"""
         if name:
             return self.providers.get(name)
-        
+
         if self._primary_provider:
             provider = self.providers.get(self._primary_provider)
             if provider and provider.is_configured():
                 return provider
-        
+
         # Return first configured provider
         for provider in self.providers.values():
             if provider.is_configured():
                 return provider
-        
+
         return None
-    
+
     def get_all_accounts(self) -> List[SocialAccount]:
         """Get accounts from all configured providers"""
         accounts = []
@@ -153,18 +186,20 @@ class PublishingManager:
                 except Exception as e:
                     print(f"⚠️  Error fetching accounts from {provider.get_name()}: {e}")
         return accounts
-    
-    def publish(self, request: PublishRequest, provider_name: Optional[str] = None) -> PublishResult:
+
+    def publish(
+        self, request: PublishRequest, provider_name: Optional[str] = None
+    ) -> PublishResult:
         """Publish using specified or primary provider"""
         provider = self.get_provider(provider_name)
-        
+
         if not provider:
             return PublishResult(
                 success=False,
                 error="No configured publishing provider available",
                 error_code=PublishErrorCode.NOT_CONFIGURED,
             )
-        
+
         if not provider.is_configured():
             return PublishResult(
                 success=False,
@@ -172,5 +207,5 @@ class PublishingManager:
                 provider=provider.get_name(),
                 error_code=PublishErrorCode.NOT_CONFIGURED,
             )
-        
+
         return provider.publish(request)

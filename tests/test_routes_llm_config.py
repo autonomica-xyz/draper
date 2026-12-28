@@ -230,7 +230,7 @@ class TestSecretServiceExtensions:
         assert params is not None
         assert params["model"] == "openai/glm-4.7"
         assert params["api_key"] == "sk-test-key"
-        assert params["api_base"] == "https://api.zai.ai/v1"
+        assert params["api_base"] == "https://api.z.ai/api/paas/v4"
 
     def test_resolve_project_llm_uses_env_fallback(self, container, monkeypatch):
         monkeypatch.setenv("DEEPSEEK_API_KEY", "env-fallback-key")
