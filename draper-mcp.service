@@ -1,0 +1,26 @@
+[Unit]
+Description=Draper Marketing Pipeline MCP (streamable HTTP)
+After=network.target draper-dashboard.service
+
+[Service]
+Type=simple
+User=draper
+Group=draper
+WorkingDirectory=/opt/draper
+Environment=PATH=/opt/draper/.venv/bin:/usr/bin:/bin
+Environment=DRAPER_DATA_DIR=/opt/draper/data
+# Public URL clients use to reach /mcp through your TLS reverse proxy.
+Environment=DRAPER_MCP_RESOURCE_URL=https://draper.example.com/mcp
+EnvironmentFile=/etc/draper.env
+# Loopback only: put a TLS reverse proxy on this host in front of it.
+ExecStart=/opt/draper/.venv/bin/python -m mcp_server --transport streamable-http --host 127.0.0.1 --port 9000
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/draper/data
+
+[Install]
+WantedBy=multi-user.target

@@ -29,11 +29,34 @@ class ContentWorkflowService:
         scheduled_date: str = None,
         explicit_tags: str = "",
         fallback_platform: str = "twitter",
+        use_next_slot: bool = False,
     ) -> Dict:
         """Approve review content and schedule it through the mapped provider."""
         record = self.feedback_manager._load_review_record(review_id)
         if not record:
             return {"success": False, "error": "Record not found"}
+        if str(record.get("status") or "") == "quarantined" or record.get("quarantined"):
+            return {
+                "success": False,
+                "review_id": review_id,
+                "error": (
+                    "Quarantined drafts cannot be scheduled or published; "
+                    "unquarantine first"
+                ),
+                "code": "QUARANTINED",
+                "scheduling": {"scheduled": False},
+            }
+
+        if not scheduled_date and not use_next_slot:
+            return {
+                "success": False,
+                "review_id": review_id,
+                "error": (
+                    "Scheduling requires an explicit scheduled_date or use_next_slot=True"
+                ),
+                "code": "SCHEDULE_SLOT_REQUIRED",
+                "scheduling": {"scheduled": False},
+            }
 
         original_status = record.get("status", "pending_review")
         try:
@@ -41,9 +64,35 @@ class ContentWorkflowService:
                 record,
                 fallback_platform=fallback_platform,
                 scheduled_at=scheduled_date,
-                schedule_next_slot=not bool(scheduled_date),
+                schedule_next_slot=bool(use_next_slot) and not bool(scheduled_date),
             )
             result = attempt.result
+
+            # A successful provider call is only treated as scheduled when the
+            # caller requested a slot. Providers that omit PublishResult.scheduled
+            # still count when scheduled_date or use_next_slot was explicit.
+            if result.success and not (
+                result.scheduled or scheduled_date or use_next_slot
+            ):
+                record["status"] = original_status
+                record["scheduling_error"] = (
+                    "Provider created an unscheduled draft; refusing to mark scheduled"
+                )
+                if result.draft_id:
+                    record["draft_id"] = result.draft_id
+                self.feedback_manager._save_review_record(review_id, record)
+                return {
+                    "success": False,
+                    "review_id": review_id,
+                    "status": record["status"],
+                    "error": record["scheduling_error"],
+                    "scheduling": {
+                        "scheduled": False,
+                        "error": record["scheduling_error"],
+                        "provider": result.provider,
+                        "draft_id": result.draft_id,
+                    },
+                }
 
             if result.success:
                 record["status"] = "scheduled"
@@ -123,6 +172,15 @@ class ContentWorkflowService:
         record = self.feedback_manager._load_review_record(review_id)
         if not record:
             return {"success": False, "error": "Record not found"}
+        if str(record.get("status") or "") == "quarantined" or record.get("quarantined"):
+            return {
+                "success": False,
+                "error": (
+                    "Quarantined drafts cannot be scheduled or published; "
+                    "unquarantine first"
+                ),
+                "code": "QUARANTINED",
+            }
 
         content = record.get("post_data", {}).get("content", "")
         if not content:

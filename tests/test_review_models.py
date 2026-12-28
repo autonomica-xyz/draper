@@ -27,7 +27,7 @@ class TestReviewStatusContract:
     """Pin ReviewStatus membership and value mapping."""
 
     def test_status_has_exactly_seven_members(self):
-        """Six current statuses + REJECTED alias = seven total members."""
+        """Current statuses + REJECTED alias + QUARANTINED."""
         members = {member.value for member in ReviewStatus}
         assert members == {
             "pending_review",
@@ -37,6 +37,7 @@ class TestReviewStatusContract:
             "needs_work",
             "declined",
             "rejected",
+            "quarantined",
         }
 
     @pytest.mark.parametrize(
@@ -49,6 +50,7 @@ class TestReviewStatusContract:
             (ReviewStatus.NEEDS_WORK, "needs_work"),
             (ReviewStatus.DECLINED, "declined"),
             (ReviewStatus.REJECTED, "rejected"),
+            (ReviewStatus.QUARANTINED, "quarantined"),
         ],
     )
     def test_member_value_is_lowercased_name(self, member, expected_value):
@@ -65,7 +67,7 @@ class TestReviewActionContract:
     """Pin ReviewAction membership and value mapping."""
 
     def test_action_has_exactly_six_members(self):
-        """APPROVE, DECLINE, NEEDS_WORK, SCHEDULE, PUBLISH, ATTACH_MEDIA."""
+        """APPROVE, DECLINE, NEEDS_WORK, SCHEDULE, PUBLISH, ATTACH_MEDIA, UNQUARANTINE."""
         members = {member.value for member in ReviewAction}
         assert members == {
             "approve",
@@ -74,6 +76,7 @@ class TestReviewActionContract:
             "schedule",
             "publish",
             "attach_media",
+            "unquarantine",
         }
 
     @pytest.mark.parametrize(
@@ -85,6 +88,7 @@ class TestReviewActionContract:
             (ReviewAction.SCHEDULE, "schedule"),
             (ReviewAction.PUBLISH, "publish"),
             (ReviewAction.ATTACH_MEDIA, "attach_media"),
+            (ReviewAction.UNQUARANTINE, "unquarantine"),
         ],
     )
     def test_member_value_is_lowercased_name(self, member, expected_value):

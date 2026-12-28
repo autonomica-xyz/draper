@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends
+from starlette.concurrency import run_in_threadpool
 
 from dashboard.dependencies import get_container
 
@@ -37,10 +38,11 @@ async def api_health():
 
 @router.get("/api/health/deep")
 async def api_health_deep(container: Any = Depends(get_container)):
-    db_ok, db_error = _check_db(container.store)
-    worker_last_active = _worker_last_active(container.store)
-    queue_depth = _queue_depth(container)
-    recent_failure_rate = _recent_failure_rate(container.store)
+    # Diagnostics hit SQLite directly -- run off the event loop.
+    db_ok, db_error = await run_in_threadpool(_check_db, container.store)
+    worker_last_active = await run_in_threadpool(_worker_last_active, container.store)
+    queue_depth = await run_in_threadpool(_queue_depth, container)
+    recent_failure_rate = await run_in_threadpool(_recent_failure_rate, container.store)
     env_vars_set = {name: bool(os.getenv(name)) for name in _CRITICAL_ENV_VARS}
     status = "ok" if db_ok and recent_failure_rate < 0.5 else "degraded"
     body: dict[str, Any] = {

@@ -9,11 +9,13 @@ the standard mechanical substitutions applied across the plan:
   (or ``container.<collaborator>`` via ``Depends(get_container)`` for
   one-off accesses).
 
-Threat T-03-03-03 (DoS via /api/generate): the ``{async: true}``
-short-circuit is preserved verbatim — when ``enqueue_requested`` is true
-the route enqueues a job and returns ``{success, async, job_id, job}``
-WITHOUT calling ``generator.generate_batch``. The RateLimiter
-``EXPENSIVE_ROUTE_LIMITS`` (Plan 03-01) guards the synchronous path.
+Threat T-03-03-03 (DoS via /api/generate): long LLM work goes through
+the job queue by default — the route enqueues a ``generate_content``
+job and returns ``{success, async, job_id, job}`` WITHOUT calling
+``generator.generate_batch``. ``{"sync": true}`` is an explicit opt-out
+that runs the batch inline via ``run_in_threadpool`` so the event loop
+is never blocked either way. The RateLimiter ``EXPENSIVE_ROUTE_LIMITS``
+(Plan 03-01) still guards this route.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from starlette.concurrency import run_in_threadpool
 
 from dashboard.dependencies import (
     get_container,
@@ -50,6 +53,7 @@ class GenerateContentRequest(BaseModel):
     background: bool = False
     enqueue: bool = False
     repurpose: bool = False
+    sync: bool = False
 
     @field_validator("platform")
     @classmethod
@@ -63,7 +67,10 @@ class GenerateContentRequest(BaseModel):
 
     @property
     def enqueue_requested(self) -> bool:
-        return self.async_ or self.background or self.enqueue
+        # Long LLM work goes through the job queue by default. Only an
+        # explicit ``sync: true`` (without an async-style flag) opts into
+        # the inline path, which itself runs off the event loop.
+        return self.async_ or self.background or self.enqueue or not self.sync
 
 
 @router.post("/api/generate")
@@ -85,15 +92,21 @@ async def api_generate_content(
     platforms = [platform] if platform else None
     request_project_id = body.project_id
     if not request_project_id:
-        request_project_id = _default_project_id_for_request(request)
-    if not request_project_id or not container.project_manager.get_project(
-        request_project_id
-    ):
+        # Reads the current-project pointer from SQLite -- run off the loop.
+        request_project_id = await run_in_threadpool(
+            _default_project_id_for_request, request
+        )
+
+    def _project_exists():
+        return bool(container.project_manager.get_project(request_project_id))
+
+    if not request_project_id or not await run_in_threadpool(_project_exists):
         return {"success": False, "error": "project_id is required"}
     _require_project_access(request, request_project_id, "editor")
 
     if body.enqueue_requested:
-        job = job_queue.enqueue(
+        job = await run_in_threadpool(
+            job_queue.enqueue,
             "generate_content",
             project_id=request_project_id,
             payload={
@@ -111,9 +124,66 @@ async def api_generate_content(
             "job": job,
         }
 
+    from services.generation_pipeline import (
+        GenerationPipeline,
+        default_critic_from_env,
+        default_writer_from_generator,
+        two_pass_enabled,
+    )
+
+    if two_pass_enabled(container.project_manager, request_project_id):
+        try:
+            generator = await run_in_threadpool(
+                container.get_generator_for_project, request_project_id
+            )
+            materials = await run_in_threadpool(
+                container.store.list_source_material_records,
+                request_project_id,
+            )
+
+            def _run_pipeline():
+                pipeline = GenerationPipeline(
+                    store=container.store,
+                    project_manager=container.project_manager,
+                    feedback_manager=feedback_manager,
+                    writer=default_writer_from_generator(generator),
+                    critic=default_critic_from_env(),
+                )
+                review_ids = []
+                quarantined = []
+                chosen = (platforms or ["twitter"])[0]
+                for _ in range(count):
+                    result = pipeline.run(
+                        request_project_id,
+                        platform=chosen,
+                        content_type=body.content_type or "post",
+                        source_material=materials or [],
+                        channel="API",
+                    )
+                    if result.get("success") and result.get("review_id"):
+                        review_ids.append(result["review_id"])
+                    elif result.get("quarantined"):
+                        quarantined.append(result.get("review_id"))
+                return review_ids, quarantined
+
+            review_ids, quarantined = await run_in_threadpool(_run_pipeline)
+            return {
+                "success": True,
+                "count": len(review_ids),
+                "review_ids": review_ids,
+                "quarantined": quarantined,
+                "pipeline": "two_pass",
+            }
+        except Exception as e:
+            print(f"Content generation failed: {e}")
+            return {"success": False, "error": "Generation failed"}
+
     try:
-        generator = container.get_generator_for_project(request_project_id)
-        batch_result = generator.generate_batch(
+        generator = await run_in_threadpool(
+            container.get_generator_for_project, request_project_id
+        )
+        batch_result = await run_in_threadpool(
+            generator.generate_batch,
             count=count,
             platforms=platforms,
             repurpose=body.repurpose,
@@ -127,13 +197,17 @@ async def api_generate_content(
         print(f"Content generation failed: {e}")
         return {"success": False, "error": "Generation failed"}
 
-    review_ids = []
-    for post in batch:
-        post["project_id"] = request_project_id
-        if body.content_type:
-            post["content_type"] = body.content_type
-        record = feedback_manager.post_content_for_review(post, "API")
-        review_ids.append(record.get("review_id"))
+    def _post_for_review(posts):
+        review_ids = []
+        for post in posts:
+            post["project_id"] = request_project_id
+            if body.content_type:
+                post["content_type"] = body.content_type
+            record = feedback_manager.post_content_for_review(post, "API")
+            review_ids.append(record.get("review_id"))
+        return review_ids
+
+    review_ids = await run_in_threadpool(_post_for_review, batch)
 
     return {"success": True, "count": len(batch), "review_ids": review_ids, "items": batch}
 

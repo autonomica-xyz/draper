@@ -109,7 +109,7 @@ class TestRequestModelsHomes:
         from dashboard.routes.reviews import ApproveContentRequest
 
         body = ApproveContentRequest()
-        assert body.publish is True
+        assert body.publish is False
 
     def test_approve_content_request_accepts_publish_false(self):
         from dashboard.routes.reviews import ApproveContentRequest

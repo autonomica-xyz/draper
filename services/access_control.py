@@ -14,6 +14,8 @@ MIN_TOKEN_LENGTH = 16
 ROLE_ORDER = ("viewer", "editor", "publisher", "owner")
 ROLE_RANK = {role: idx for idx, role in enumerate(ROLE_ORDER)}
 DEFAULT_SCOPED_ROLE = "viewer"
+MCP_SCOPES = ("full", "ideas", "draft-only")
+DEFAULT_MCP_SCOPE = "full"
 
 
 class AccessDeniedError(PermissionError):
@@ -29,6 +31,7 @@ class Principal:
     is_admin: bool = False
     project_roles: Dict[str, str] = field(default_factory=dict)
     mcp_enabled: bool = False
+    mcp_scope: str = DEFAULT_MCP_SCOPE
     token_prefix: str = ""
 
     @property
@@ -107,6 +110,11 @@ def hash_access_token(token: str) -> str:
 def normalize_role(role: str, default: str = DEFAULT_SCOPED_ROLE) -> str:
     role = (role or default).strip().lower()
     return role if role in ROLE_RANK else default
+
+
+def normalize_mcp_scope(scope: str, default: str = DEFAULT_MCP_SCOPE) -> str:
+    scope = (scope or default).strip().lower()
+    return scope if scope in MCP_SCOPES else default
 
 
 def cap_role(role: str, max_role: str) -> str:
@@ -204,6 +212,7 @@ class DashboardAccessPolicy:
                 for project_id, role in (record.get("project_roles") or {}).items()
             },
             mcp_enabled=bool(record.get("mcp_enabled")),
+            mcp_scope=normalize_mcp_scope(record.get("mcp_scope", DEFAULT_MCP_SCOPE)),
             token_prefix=record.get("token_prefix", ""),
         )
 

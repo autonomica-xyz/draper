@@ -13,6 +13,12 @@ Behavior, response shapes, exception translation, redirect targets, and form
 delegator patterns (the FakeRequest shim) are preserved byte-for-byte. The
 authz helpers are imported from ``dashboard.middleware.auth`` -- never
 duplicated.
+
+Event-loop safety: every sync service call here (SQLite reads/writes,
+Typefully/Late/Nostr publishing via the review workflows, scheduled-post
+storage) runs through ``run_in_threadpool``. Long LLM work (auto-fix after
+needs-work / regenerate) is enqueued as a ``fix_content`` job via
+``rw.apply_auto_fix`` and drained by the worker.
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ from pydantic import (
     ValidationError,
     field_validator,
 )
+from starlette.concurrency import run_in_threadpool
 
 from data.review_models import ReviewAction
 from dashboard.dependencies import (
@@ -86,13 +93,14 @@ class ScheduleContentRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     scheduled_date: Optional[str] = Field(default=None, max_length=80)
+    use_next_slot: bool = False
     feedback: str = Field(default="", max_length=MAX_CONTENT_PLAN_CHARS)
 
 
 class ApproveContentRequest(BaseModel):
     """Validated body for /api/content/{review_id}/approve.
 
-    The ``publish`` flag (default true) is the surface-level pin for ARCH-03
+    The ``publish`` flag (default false) is the surface-level pin for ARCH-03
     success criterion #3: when false, the route calls transition(APPROVE)
     only and skips transition(SCHEDULE), leaving every provider untouched.
     """
@@ -101,7 +109,8 @@ class ApproveContentRequest(BaseModel):
 
     feedback: str = Field(default="", max_length=MAX_CONTENT_PLAN_CHARS)
     scheduled_date: Optional[str] = Field(default=None, max_length=80)
-    publish: bool = True
+    publish: bool = False
+    use_next_slot: bool = False
     tags: str = Field(default="", max_length=MAX_CONTENT_PLAN_CHARS)
 
 
@@ -113,24 +122,30 @@ async def approve_content(
     channel: str = Form("twitter"),
     scheduled_date: str = Form(""),
     tags: str = Form(""),
-    publish: str = Form("true"),
+    publish: str = Form("false"),
+    use_next_slot: str = Form("false"),
     rw: Any = Depends(get_review_workflow),
 ):
-    try:
+    def _approve_and_schedule():
         rw.transition(
             review_id,
             ReviewAction.APPROVE,
             feedback=feedback,
             explicit_tags=tags,
         )
-        if publish.lower() != "false":
+        if publish.lower() == "true":
             rw.transition(
                 review_id,
                 ReviewAction.SCHEDULE,
                 feedback=feedback or "Approved and scheduled",
                 scheduled_date=scheduled_date or None,
                 platform=channel,
+                use_next_slot=use_next_slot.lower() == "true" or not bool(scheduled_date),
             )
+
+    try:
+        # SCHEDULE reaches the publishing providers (sync network I/O).
+        await run_in_threadpool(_approve_and_schedule)
     except ReviewTransitionError as e:
         print(f"Warning: Approval failed: {e.code}: {e.message}")
 
@@ -146,7 +161,7 @@ async def request_changes(
     rw: Any = Depends(get_review_workflow),
     container: Any = Depends(get_container),
 ):
-    try:
+    def _needs_work():
         rw.transition(
             review_id,
             ReviewAction.NEEDS_WORK,
@@ -154,6 +169,9 @@ async def request_changes(
             explicit_tags=tags,
         )
         rw.apply_auto_fix(review_id, feedback=feedback, job_queue=container.job_queue)
+
+    try:
+        await run_in_threadpool(_needs_work)
     except ReviewTransitionError as e:
         print(f"Warning: needs-work transition failed: {e.code}: {e.message}")
     except Exception as e:
@@ -177,7 +195,8 @@ async def decline_content_api(
         explicit_tags = ""
 
     try:
-        rw.transition(
+        await run_in_threadpool(
+            rw.transition,
             review_id,
             ReviewAction.DECLINE,
             feedback=feedback,
@@ -217,39 +236,58 @@ async def schedule_content(
 ):
     scheduled_at = f"{scheduled_date}T{scheduled_time}"
 
-    record = container.feedback_manager._load_review_record(review_id)
-    if record:
-        project_id = container.resolve_record_project_id(record)
-        if not project_id:
-            print(f"Warning: cannot schedule {review_id}: missing project_id")
-        else:
-            container.project_manager.verify_project_match(
-                record["post_data"].get("project_id"),
-                project_id,
-            )
-            post_id = container.schedule_post(
-                record["post_data"],
-                scheduled_at,
-                review_id=review_id,
-            )
-            job = container.job_queue.enqueue(
-                "publish_scheduled_post",
-                project_id=project_id,
-                available_at=scheduled_at,
-                payload={
-                    "post_id": post_id,
-                    "review_id": review_id,
-                    "project_id": project_id,
-                    "platform": record["post_data"].get("platform"),
+    def _schedule():
+        record = container.feedback_manager._load_review_record(review_id)
+        if record and (
+            str(record.get("status") or "") == "quarantined" or record.get("quarantined")
+        ):
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "success": False,
+                    "error": (
+                        "Quarantined drafts cannot be scheduled or published; "
+                        "unquarantine first"
+                    ),
+                    "code": "QUARANTINED",
                 },
             )
-            scheduled_record = container.store.get_scheduled_record(post_id)
-            if scheduled_record:
-                scheduled_record["job_id"] = job["job_id"]
-                container.store.save_scheduled_record(scheduled_record)
-            container.feedback_manager.process_feedback(
-                review_id, "schedule", feedback
-            )
+        if record:
+            project_id = container.resolve_record_project_id(record)
+            if not project_id:
+                print(f"Warning: cannot schedule {review_id}: missing project_id")
+            else:
+                container.project_manager.verify_project_match(
+                    record["post_data"].get("project_id"),
+                    project_id,
+                )
+                post_id = container.schedule_post(
+                    record["post_data"],
+                    scheduled_at,
+                    review_id=review_id,
+                )
+                job = container.job_queue.enqueue(
+                    "publish_scheduled_post",
+                    project_id=project_id,
+                    available_at=scheduled_at,
+                    payload={
+                        "post_id": post_id,
+                        "review_id": review_id,
+                        "project_id": project_id,
+                        "platform": record["post_data"].get("platform"),
+                    },
+                )
+                scheduled_record = container.store.get_scheduled_record(post_id)
+                if scheduled_record:
+                    scheduled_record["job_id"] = job["job_id"]
+                    container.store.save_scheduled_record(scheduled_record)
+                container.feedback_manager.process_feedback(
+                    review_id, "schedule", feedback
+                )
+
+    blocked = await run_in_threadpool(_schedule)
+    if blocked is not None:
+        return blocked
 
     return pipeline_redirect(request)
 
@@ -260,8 +298,13 @@ async def regenerate_content(
     request: Request,
     feedback: str = Form("Please regenerate this content"),
     rw: Any = Depends(get_review_workflow),
+    container: Any = Depends(get_container),
 ):
-    return await request_changes(review_id, request, feedback, rw)
+    # Regenerate == needs-work: mark it, then enqueue the fix_content job
+    # (the LLM auto-fix runs in the worker, never on the event loop).
+    return await request_changes(
+        review_id, request, feedback=feedback, rw=rw, container=container
+    )
 
 
 @router.post("/reject/{review_id}")
@@ -271,7 +314,7 @@ async def reject_content(
     feedback: str = Form(""),
     fm: Any = Depends(get_feedback_manager),
 ):
-    fm.process_feedback(review_id, "reject", feedback)
+    await run_in_threadpool(fm.process_feedback, review_id, "reject", feedback)
     return pipeline_redirect(request)
 
 
@@ -280,10 +323,13 @@ async def delete_scheduled(
     post_id: str,
     container: Any = Depends(get_container),
 ):
-    container.store.delete_scheduled_record(post_id)
-    for job in container.job_queue.list(status="queued", limit=500):
-        if job.get("payload", {}).get("post_id") == post_id:
-            container.job_queue.cancel(job["job_id"])
+    def _delete():
+        container.store.delete_scheduled_record(post_id)
+        for job in container.job_queue.list(status="queued", limit=500):
+            if job.get("payload", {}).get("post_id") == post_id:
+                container.job_queue.cancel(job["job_id"])
+
+    await run_in_threadpool(_delete)
     return RedirectResponse(url="/scheduled", status_code=303)
 
 
@@ -303,7 +349,8 @@ async def sync_analytics(
     request: Request,
     container: Any = Depends(get_container),
 ):
-    project_id = _default_project_id_for_request(request)
+    # SQLite current-project read -- run off the event loop.
+    project_id = await run_in_threadpool(_default_project_id_for_request, request)
     if project_id:
         _require_project_access(request, project_id, "publisher")
     elif _request_principal(request).is_scoped:
@@ -311,7 +358,8 @@ async def sync_analytics(
             status_code=400,
             content={"success": False, "error": "project_id is required"},
         )
-    container.job_queue.enqueue(
+    await run_in_threadpool(
+        container.job_queue.enqueue,
         "sync_analytics",
         project_id=project_id,
         payload={"project_id": project_id} if project_id else {},
@@ -327,9 +375,19 @@ async def get_calendar_events(
     project: str = "",
     container: Any = Depends(get_container),
 ):
-    project = project or _default_project_id_for_request(request)
+    # SQLite current-project read -- run off the event loop.
+    project = project or await run_in_threadpool(
+        _default_project_id_for_request, request
+    )
     if project:
         _require_project_access(request, project, "viewer")
+
+    # Includes TypefullySyncClient calls (sync network I/O) -- run off-loop.
+    events = await run_in_threadpool(_load_calendar_events, container, project)
+    return {"success": True, "events": events}
+
+
+def _load_calendar_events(container: Any, project: Optional[str]) -> list:
     events = []
     seen_ids = set()
 
@@ -529,7 +587,7 @@ async def get_calendar_events(
     except Exception as e:
         print(f"Calendar: could not load Typefully drafts: {e}")
 
-    return {"success": True, "events": events}
+    return events
 
 
 @router.post("/api/calendar/events/{event_id}/reschedule")
@@ -544,13 +602,15 @@ async def reschedule_calendar_event(
     if not new_scheduled_at:
         return {"success": False, "error": "scheduled_at is required"}
 
-    post = store.get_scheduled_record(event_id)
-    if not post:
-        return {"success": False, "error": "Event not found"}
-    post["scheduled_at"] = new_scheduled_at
-    store.save_scheduled_record(post)
+    def _reschedule():
+        post = store.get_scheduled_record(event_id)
+        if not post:
+            return {"success": False, "error": "Event not found"}
+        post["scheduled_at"] = new_scheduled_at
+        store.save_scheduled_record(post)
+        return {"success": True}
 
-    return {"success": True}
+    return await run_in_threadpool(_reschedule)
 
 
 @router.get("/api/content")
@@ -567,36 +627,39 @@ async def api_list_content(
     if project_id:
         _require_project_access(request, project_id, "viewer")
 
-    reviews = fm._load_reviews()
-    status_map = {
-        "pending": "pending_review",
-        "approved": "approved",
-        "scheduled": "scheduled",
-        "published": "published",
-        "declined": "declined",
-    }
-    internal_status = status_map.get(status_filter, status_filter)
+    def _list_content():
+        reviews = fm._load_reviews()
+        status_map = {
+            "pending": "pending_review",
+            "approved": "approved",
+            "scheduled": "scheduled",
+            "published": "published",
+            "declined": "declined",
+        }
+        internal_status = status_map.get(status_filter, status_filter)
 
-    filtered = [r for r in reviews.values() if r.get("status") == internal_status]
-    if project_id:
-        filtered = [
-            r
-            for r in filtered
-            if r.get("project_id") == project_id
-            or r.get("post_data", {}).get("project_id") == project_id
-        ]
+        filtered = [r for r in reviews.values() if r.get("status") == internal_status]
+        if project_id:
+            filtered = [
+                r
+                for r in filtered
+                if r.get("project_id") == project_id
+                or r.get("post_data", {}).get("project_id") == project_id
+            ]
 
-    filtered.sort(key=lambda x: x.get("created_at", ""), reverse=True)
-    total = len(filtered)
-    filtered = filtered[offset : offset + limit]
+        filtered.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+        total = len(filtered)
+        filtered = filtered[offset : offset + limit]
 
-    return {
-        "success": True,
-        "total": total,
-        "offset": offset,
-        "limit": limit,
-        "items": filtered,
-    }
+        return {
+            "success": True,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "items": filtered,
+        }
+
+    return await run_in_threadpool(_list_content)
 
 
 @router.post("/api/content/{review_id}/approve")
@@ -613,7 +676,8 @@ async def api_approve_content(
         body = ApproveContentRequest()
 
     try:
-        record = rw.transition(
+        record = await run_in_threadpool(
+            rw.transition,
             review_id,
             ReviewAction.APPROVE,
             feedback=body.feedback,
@@ -631,11 +695,14 @@ async def api_approve_content(
         }
 
     try:
-        scheduled = rw.transition(
+        # SCHEDULE reaches the publishing providers (sync network I/O).
+        scheduled = await run_in_threadpool(
+            rw.transition,
             review_id,
             ReviewAction.SCHEDULE,
             feedback=body.feedback or "Approved and scheduled via API",
             scheduled_date=body.scheduled_date,
+            use_next_slot=body.use_next_slot or not bool(body.scheduled_date),
         )
     except ReviewTransitionError as e:
         return {
@@ -670,7 +737,8 @@ async def api_reject_content(
         body = {}
 
     try:
-        rw.transition(
+        await run_in_threadpool(
+            rw.transition,
             review_id,
             ReviewAction.DECLINE,
             feedback=body.get("feedback", "Rejected via API"),
@@ -701,13 +769,15 @@ async def api_needs_work_content(
         explicit_tags = str(tags or "")
 
     try:
-        rw.transition(
+        await run_in_threadpool(
+            rw.transition,
             review_id,
             ReviewAction.NEEDS_WORK,
             feedback=feedback,
             explicit_tags=explicit_tags,
         )
-        job = rw.apply_auto_fix(
+        job = await run_in_threadpool(
+            rw.apply_auto_fix,
             review_id,
             feedback=feedback,
             job_queue=container.job_queue,
@@ -740,12 +810,72 @@ async def api_schedule_content(
     except Exception:
         return {"success": False, "error": "Invalid JSON body"}
 
-    result = container.content_workflow.approve_and_schedule(
+    result = await run_in_threadpool(
+        container.content_workflow.approve_and_schedule,
         review_id=review_id,
         feedback=body.feedback,
         scheduled_date=body.scheduled_date,
+        use_next_slot=body.use_next_slot,
     )
+    if result.get("code") == "QUARANTINED":
+        return JSONResponse(status_code=409, content=result)
     return result
+
+
+@router.post("/api/content/{review_id}/unquarantine")
+async def api_unquarantine_content(
+    review_id: str,
+    request: Request,
+    container: Any = Depends(get_container),
+):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    def _unquarantine():
+        record = container.feedback_manager._load_review_record(review_id)
+        if not record:
+            return JSONResponse(
+                status_code=404,
+                content={"success": False, "error": f"Content not found: {review_id}"},
+            )
+        project_id = record.get("project_id") or (record.get("post_data") or {}).get(
+            "project_id"
+        )
+        if not project_id:
+            return JSONResponse(
+                status_code=400,
+                content={"success": False, "error": "Content has no project_id"},
+            )
+        _require_project_access(request, project_id, "editor")
+        principal = getattr(request.state, "principal", None)
+        if getattr(principal, "mcp_scope", "full") == "ideas":
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "success": False,
+                    "error": "ideas-scope tokens cannot unquarantine content",
+                },
+            )
+        try:
+            updated = container.review_workflow.transition(
+                review_id,
+                ReviewAction.UNQUARANTINE,
+                feedback=(body or {}).get("feedback") or "Unquarantined for review",
+            )
+        except ReviewTransitionError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={"success": False, "error": exc.message, "code": exc.code},
+            )
+        return {
+            "success": True,
+            "review_id": review_id,
+            "status": updated.raw.get("status"),
+        }
+
+    return await run_in_threadpool(_unquarantine)
 
 
 @router.post("/api/content/{review_id}/carousel")
@@ -778,7 +908,9 @@ async def api_generate_visual_prop(
     request: Request,
     container: Any = Depends(get_container),
 ):
-    record = container.feedback_manager._load_review_record(review_id)
+    record = await run_in_threadpool(
+        container.feedback_manager._load_review_record, review_id
+    )
     if not record:
         return {"success": False, "error": f"Review {review_id} not found"}
 
@@ -824,7 +956,8 @@ async def api_generate_visual_prop(
         )
 
         if images:
-            container.review_workflow.transition(
+            await run_in_threadpool(
+                container.review_workflow.transition,
                 review_id,
                 ReviewAction.ATTACH_MEDIA,
                 media={
@@ -854,7 +987,9 @@ async def api_generate_infographic(
     request: Request,
     container: Any = Depends(get_container),
 ):
-    record = container.feedback_manager._load_review_record(review_id)
+    record = await run_in_threadpool(
+        container.feedback_manager._load_review_record, review_id
+    )
     if not record:
         return {"success": False, "error": f"Review {review_id} not found"}
 
@@ -906,7 +1041,8 @@ async def api_generate_infographic(
         )
 
         if images:
-            container.review_workflow.transition(
+            await run_in_threadpool(
+                container.review_workflow.transition,
                 review_id,
                 ReviewAction.ATTACH_MEDIA,
                 media={
@@ -942,8 +1078,12 @@ async def api_publish_content(
     except Exception:
         return {"success": False, "error": "Invalid JSON body"}
 
-    return container.content_workflow.publish_review(
+    result = await run_in_threadpool(
+        container.content_workflow.publish_review,
         body.review_id,
         provider_name=body.provider,
         platform=body.platform,
     )
+    if result.get("code") == "QUARANTINED":
+        return JSONResponse(status_code=409, content=result)
+    return result

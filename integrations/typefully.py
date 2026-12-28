@@ -69,7 +69,7 @@ class TypefullyClient:
             headers={
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
-                "User-Agent": "marketing-pipeline/1.0"
+                "User-Agent": "draper/1.0"
             },
             timeout=30.0
         )
@@ -259,7 +259,7 @@ class TypefullySyncClient:
             headers={
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
-                "User-Agent": "marketing-pipeline/1.0"
+                "User-Agent": "draper/1.0"
             },
             timeout=30.0
         )
@@ -345,6 +345,8 @@ class TypefullySyncClient:
             limit: Max results (1-50)
         """
         try:
+            # Typefully v2 rejects limit > 50 with 422 (query.limit); clamp.
+            limit = min(max(1, limit), 50)
             params: Dict[str, Any] = {"limit": limit}
             if status:
                 params["status"] = status

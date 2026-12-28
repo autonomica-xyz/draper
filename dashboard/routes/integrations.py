@@ -17,6 +17,7 @@ import os
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
+from starlette.concurrency import run_in_threadpool
 
 from dashboard.dependencies import get_secret_service
 
@@ -29,7 +30,8 @@ async def get_integrations(
     request: Request,
     secret_service: Any = Depends(get_secret_service),
 ):
-    typefully_prefs = secret_service.get_provider_config(
+    typefully_prefs = await run_in_threadpool(
+        secret_service.get_provider_config,
         project_id,
         "typefully",
     )
@@ -56,7 +58,8 @@ async def save_typefully_integration(
 ):
     data = await request.json()
 
-    secret_service.update_provider_config(
+    await run_in_threadpool(
+        secret_service.update_provider_config,
         project_id,
         "typefully",
         data,
@@ -76,20 +79,24 @@ async def test_typefully_connection(
     project_id: str,
     secret_service: Any = Depends(get_secret_service),
 ):
-    api_key = secret_service.get_api_key(project_id, "typefully")
+    api_key = await run_in_threadpool(secret_service.get_api_key, project_id, "typefully")
     if not api_key:
         return {"success": False, "error": "Typefully API key is not configured"}
 
-    try:
+    def _test_connection():
         from integrations.typefully import TypefullySyncClient
 
         with TypefullySyncClient(api_key=api_key) as client:
-            accounts = client.get_social_accounts()
-            return {
-                "success": True,
-                "message": f"Connected! Found {len(accounts)} account(s)",
-                "accounts": accounts,
-            }
+            return client.get_social_accounts()
+
+    try:
+        # TypefullySyncClient is a sync network client -- run off the loop.
+        accounts = await run_in_threadpool(_test_connection)
+        return {
+            "success": True,
+            "message": f"Connected! Found {len(accounts)} account(s)",
+            "accounts": accounts,
+        }
     except Exception as e:
         print(f"Typefully connection test failed for {project_id}: {e}")
         return {"success": False, "error": "Typefully connection failed"}
@@ -100,7 +107,7 @@ async def get_late_integration(
     project_id: str,
     secret_service: Any = Depends(get_secret_service),
 ):
-    late_config = secret_service.get_provider_config(project_id, "late")
+    late_config = await run_in_threadpool(secret_service.get_provider_config, project_id, "late")
     return {
         "configured": bool(late_config.get("api_key")),
         "api_key": secret_service.masked_suffix(late_config.get("api_key", "")),
@@ -116,7 +123,8 @@ async def save_late_integration(
 ):
     data = await request.json()
 
-    secret_service.update_provider_config(
+    await run_in_threadpool(
+        secret_service.update_provider_config,
         project_id,
         "late",
         data,
@@ -131,7 +139,8 @@ async def test_late_connection(
     project_id: str,
     secret_service: Any = Depends(get_secret_service),
 ):
-    api_key = secret_service.get_api_key(
+    api_key = await run_in_threadpool(
+        secret_service.get_api_key,
         project_id,
         "late",
         env_fallback=False,
@@ -139,11 +148,15 @@ async def test_late_connection(
     if not api_key:
         return {"success": False, "error": "No API key configured"}
 
-    try:
+    def _test_connection():
         from integrations.late_provider import LateProvider
 
         provider = LateProvider(api_key=api_key)
-        accounts = provider.get_accounts()
+        return provider.get_accounts()
+
+    try:
+        # LateProvider.get_accounts() is sync network I/O -- run off the loop.
+        accounts = await run_in_threadpool(_test_connection)
 
         accounts_data = [
             {
@@ -171,7 +184,7 @@ async def get_nostr_integration(
     project_id: str,
     secret_service: Any = Depends(get_secret_service),
 ):
-    nostr_config = secret_service.get_provider_config(project_id, "nostr")
+    nostr_config = await run_in_threadpool(secret_service.get_provider_config, project_id, "nostr")
     return {
         "configured": bool(nostr_config.get("api_key")),
         "api_key": secret_service.masked_suffix(nostr_config.get("api_key", "")),
@@ -188,7 +201,8 @@ async def save_nostr_integration(
 ):
     data = await request.json()
 
-    secret_service.update_provider_config(
+    await run_in_threadpool(
+        secret_service.update_provider_config,
         project_id,
         "nostr",
         data,
@@ -203,7 +217,8 @@ async def test_nostr_connection(
     project_id: str,
     secret_service: Any = Depends(get_secret_service),
 ):
-    api_key = secret_service.get_api_key(
+    api_key = await run_in_threadpool(
+        secret_service.get_api_key,
         project_id,
         "nostr",
         env_fallback=False,
@@ -211,11 +226,15 @@ async def test_nostr_connection(
     if not api_key:
         return {"success": False, "error": "No Nostr private key configured"}
 
-    try:
+    def _test_connection():
         from integrations.nostr_provider import NostrProvider
 
         provider = NostrProvider(private_key=api_key)
-        accounts = provider.get_accounts()
+        return provider.get_accounts()
+
+    try:
+        # NostrProvider.get_accounts() is sync crypto/IO -- run off the loop.
+        accounts = await run_in_threadpool(_test_connection)
 
         accounts_data = [
             {

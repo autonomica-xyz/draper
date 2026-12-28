@@ -12,6 +12,12 @@ Threat T-03-03-05: editor-role checks via
 ``_resource_project_id("material"|"idea", id)`` +
 ``_require_project_access`` are preserved verbatim so scoped tokens
 cannot mutate another project's materials or ideas.
+
+Event-loop safety: the LLM-backed operations (idea generation, mining,
+approve-and-generate) enqueue ``generate_ideas`` / ``approve_and_generate``
+jobs instead of running inline; every remaining sync service call
+(SQLite via IdeaLabService, URL fetches) runs through
+``run_in_threadpool`` so nothing blocks the loop.
 """
 
 from __future__ import annotations
@@ -20,10 +26,12 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from dashboard.dependencies import (
     get_container,
     get_idea_lab,
+    get_job_queue,
 )
 from dashboard.middleware.auth import (
     _default_project_id_for_request,
@@ -43,7 +51,7 @@ async def api_create_source_material(
     except Exception:
         return {"success": False, "error": "Invalid JSON body"}
 
-    try:
+    def _create_material():
         project_id = body.get("project_id")
         if not project_id:
             project_id = _default_project_id_for_request(request)
@@ -72,6 +80,9 @@ async def api_create_source_material(
             pass
 
         return {"success": True, "material": material}
+
+    try:
+        return await run_in_threadpool(_create_material)
     except ValueError as e:
         return {"success": False, "error": str(e)}
     except Exception as e:
@@ -84,31 +95,34 @@ async def api_list_source_materials(
     request: Request,
     idea_lab: Any = Depends(get_idea_lab),
 ):
-    try:
-        project_id = request.query_params.get("project_id")
-        if not project_id:
-            project_id = _default_project_id_for_request(request)
-        if not project_id:
-            return {"success": False, "error": "project_id is required"}
-        _require_project_access(request, project_id, "viewer")
+    def _list_materials():
+        try:
+            project_id = request.query_params.get("project_id")
+            if not project_id:
+                project_id = _default_project_id_for_request(request)
+            if not project_id:
+                return {"success": False, "error": "project_id is required"}
+            _require_project_access(request, project_id, "viewer")
 
-        material_type = request.query_params.get("type")
-        limit_str = request.query_params.get("limit")
-        limit = int(limit_str) if limit_str else None
+            material_type = request.query_params.get("type")
+            limit_str = request.query_params.get("limit")
+            limit = int(limit_str) if limit_str else None
 
-        items = idea_lab.list_source_material(
-            project_id=project_id,
-            material_type=material_type,
-            limit=limit,
-        )
-        return {
-            "success": True,
-            "total": len(items),
-            "items": [item.to_dict() for item in items],
-        }
-    except Exception as e:
-        print(f"List source materials failed: {e}")
-        return {"success": False, "error": "Failed to list source materials"}
+            items = idea_lab.list_source_material(
+                project_id=project_id,
+                material_type=material_type,
+                limit=limit,
+            )
+            return {
+                "success": True,
+                "total": len(items),
+                "items": [item.to_dict() for item in items],
+            }
+        except Exception as e:
+            print(f"List source materials failed: {e}")
+            return {"success": False, "error": "Failed to list source materials"}
+
+    return await run_in_threadpool(_list_materials)
 
 
 @router.get("/api/ideas/materials/{material_id}")
@@ -117,7 +131,7 @@ async def api_get_source_material(
     idea_lab: Any = Depends(get_idea_lab),
 ):
     try:
-        material = idea_lab.get_source_material(material_id)
+        material = await run_in_threadpool(idea_lab.get_source_material, material_id)
         if material is None:
             return {"success": False, "error": "Not found"}
         return {"success": True, "material": material.to_dict()}
@@ -137,7 +151,7 @@ async def api_update_source_material(
     except Exception:
         return {"success": False, "error": "Invalid JSON body"}
 
-    try:
+    def _update_material():
         allowed_fields = (
             "title",
             "note",
@@ -151,6 +165,9 @@ async def api_update_source_material(
             material_id, **updates
         )
         return {"success": True, "material": material}
+
+    try:
+        return await run_in_threadpool(_update_material)
     except ValueError as e:
         return {"success": False, "error": str(e)}
     except Exception as e:
@@ -164,7 +181,7 @@ async def api_delete_source_material(
     idea_lab: Any = Depends(get_idea_lab),
 ):
     try:
-        deleted = idea_lab.delete_source_material(material_id)
+        deleted = await run_in_threadpool(idea_lab.delete_source_material, material_id)
         if not deleted:
             return {"success": False, "error": "Not found"}
         return {"success": True, "deleted": True}
@@ -178,8 +195,11 @@ async def api_enrich_source_material(
     material_id: str,
     idea_lab: Any = Depends(get_idea_lab),
 ):
+    def _enrich():
+        return idea_lab.enrich_source_material(material_id)
+
     try:
-        enriched = idea_lab.enrich_source_material(material_id)
+        enriched = await run_in_threadpool(_enrich)
         return {"success": True, "material": enriched}
     except ValueError as e:
         return {"success": False, "error": str(e)}
@@ -200,12 +220,13 @@ async def api_enrich_batch(
 
     project_id = body.get("project_id")
     if not project_id:
-        project_id = _default_project_id_for_request(request)
+        # SQLite current-project read -- run off the event loop.
+        project_id = await run_in_threadpool(_default_project_id_for_request, request)
     if not project_id:
         return {"success": False, "error": "project_id is required"}
     _require_project_access(request, project_id, "editor")
 
-    counts = idea_lab.enrich_all_pending(project_id)
+    counts = await run_in_threadpool(idea_lab.enrich_all_pending, project_id)
     return {"success": True, "counts": counts}
 
 
@@ -214,6 +235,7 @@ async def api_generate_ideas_for_material(
     material_id: str,
     request: Request,
     idea_lab: Any = Depends(get_idea_lab),
+    job_queue: Any = Depends(get_job_queue),
 ):
     try:
         body = await request.json()
@@ -228,24 +250,48 @@ async def api_generate_ideas_for_material(
         )
     _require_project_access(request, project_id, "editor")
 
-    try:
-        result = idea_lab.generate_ideas_from_material(
-            material_id, project_id
+    # Cheap pre-flight (SQLite only) so callers keep the old 400 semantics
+    # for missing / un-enriched materials; the LLM work itself is queued.
+    material = await run_in_threadpool(idea_lab.get_source_material, material_id)
+    if material is None:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "success": False,
+                "error": f"Source material '{material_id}' not found",
+            },
         )
-        if result.get("error"):
-            return {"success": False, "error": result["error"], "ideas": [], "count": 0}
-        return {"success": True, **result}
-    except ValueError as e:
-        return JSONResponse(status_code=400, content={"success": False, "error": str(e)})
-    except Exception as e:
-        print(f"Idea generation failed for material {material_id}: {e}")
-        return {"success": False, "error": "Idea generation failed"}
+    enrichment_status = (
+        material.metadata_json.get("enrichment_status")
+        if isinstance(material.metadata_json, dict)
+        else "none"
+    )
+    if enrichment_status != "enriched":
+        return JSONResponse(
+            status_code=400,
+            content={
+                "success": False,
+                "error": (
+                    f"Source material '{material_id}' is not enriched "
+                    f"(status: {enrichment_status}). "
+                    "Enrich it first before generating ideas."
+                ),
+            },
+        )
+
+    job = await run_in_threadpool(
+        job_queue.enqueue,
+        "generate_ideas",
+        project_id=project_id,
+        payload={"project_id": project_id, "material_id": material_id},
+    )
+    return {"success": True, "async": True, "job_id": job["job_id"], "job": job}
 
 
 @router.post("/api/ideas/generate-ideas-batch")
 async def api_generate_ideas_batch(
     request: Request,
-    idea_lab: Any = Depends(get_idea_lab),
+    job_queue: Any = Depends(get_job_queue),
 ):
     try:
         body = await request.json()
@@ -260,12 +306,13 @@ async def api_generate_ideas_batch(
         )
     _require_project_access(request, project_id, "editor")
 
-    try:
-        counts = idea_lab.generate_ideas_for_project(project_id)
-        return {"success": True, "counts": counts}
-    except Exception as e:
-        print(f"Batch idea generation failed for {project_id}: {e}")
-        return {"success": False, "error": "Batch idea generation failed"}
+    job = await run_in_threadpool(
+        job_queue.enqueue,
+        "generate_ideas",
+        project_id=project_id,
+        payload={"project_id": project_id},
+    )
+    return {"success": True, "async": True, "job_id": job["job_id"], "job": job}
 
 
 @router.post("/api/ideas/ideas")
@@ -275,6 +322,10 @@ async def api_create_content_idea(
 ):
     try:
         body = await request.json()
+    except Exception:
+        return {"success": False, "error": "Failed to create content idea"}
+
+    def _create_idea():
         project_id = body.get("project_id")
         if not project_id:
             project_id = _default_project_id_for_request(request)
@@ -294,6 +345,9 @@ async def api_create_content_idea(
             metadata=body.get("metadata"),
         )
         return {"success": True, "idea": idea}
+
+    try:
+        return await run_in_threadpool(_create_idea)
     except Exception as e:
         print(f"Create content idea failed: {e}")
         return {"success": False, "error": "Failed to create content idea"}
@@ -304,32 +358,35 @@ async def api_list_content_ideas(
     request: Request,
     idea_lab: Any = Depends(get_idea_lab),
 ):
-    try:
-        project_id = request.query_params.get("project_id")
-        if not project_id:
-            project_id = _default_project_id_for_request(request)
-        if not project_id:
-            return {"success": False, "error": "project_id is required"}
-        _require_project_access(request, project_id, "viewer")
-        status = request.query_params.get("status")
-        content_pillar = request.query_params.get("content_pillar")
-        limit_str = request.query_params.get("limit")
-        limit = int(limit_str) if limit_str else None
+    def _list_ideas():
+        try:
+            project_id = request.query_params.get("project_id")
+            if not project_id:
+                project_id = _default_project_id_for_request(request)
+            if not project_id:
+                return {"success": False, "error": "project_id is required"}
+            _require_project_access(request, project_id, "viewer")
+            status = request.query_params.get("status")
+            content_pillar = request.query_params.get("content_pillar")
+            limit_str = request.query_params.get("limit")
+            limit = int(limit_str) if limit_str else None
 
-        ideas = idea_lab.list_content_ideas(
-            project_id=project_id,
-            status=status,
-            content_pillar=content_pillar,
-            limit=limit,
-        )
-        return {
-            "success": True,
-            "total": len(ideas),
-            "items": [i.to_dict() for i in ideas],
-        }
-    except Exception as e:
-        print(f"List content ideas failed: {e}")
-        return {"success": False, "error": "Failed to list content ideas"}
+            ideas = idea_lab.list_content_ideas(
+                project_id=project_id,
+                status=status,
+                content_pillar=content_pillar,
+                limit=limit,
+            )
+            return {
+                "success": True,
+                "total": len(ideas),
+                "items": [i.to_dict() for i in ideas],
+            }
+        except Exception as e:
+            print(f"List content ideas failed: {e}")
+            return {"success": False, "error": "Failed to list content ideas"}
+
+    return await run_in_threadpool(_list_ideas)
 
 
 @router.get("/api/ideas/ideas/{idea_id}")
@@ -338,7 +395,7 @@ async def api_get_content_idea(
     idea_lab: Any = Depends(get_idea_lab),
 ):
     try:
-        idea = idea_lab.get_content_idea(idea_id)
+        idea = await run_in_threadpool(idea_lab.get_content_idea, idea_id)
         if idea is None:
             return JSONResponse(
                 status_code=404, content={"success": False, "error": "Not found"}
@@ -357,8 +414,15 @@ async def api_update_content_idea(
 ):
     try:
         body = await request.json()
+    except Exception:
+        return {"success": False, "error": "Invalid JSON body"}
+
+    def _update_idea():
         updated = idea_lab.update_content_idea(idea_id, **body)
         return {"success": True, "idea": updated}
+
+    try:
+        return await run_in_threadpool(_update_idea)
     except ValueError as e:
         return JSONResponse(status_code=400, content={"success": False, "error": str(e)})
     except Exception as e:
@@ -374,12 +438,19 @@ async def api_evaluate_content_idea(
 ):
     try:
         body = await request.json()
+    except Exception:
+        return {"success": False, "error": "Invalid JSON body"}
+
+    def _evaluate_idea():
         updated = idea_lab.evaluate_content_idea(
             idea_id=idea_id,
             new_status=body.get("status", ""),
             evaluation_notes=body.get("evaluation_notes"),
         )
         return {"success": True, "idea": updated}
+
+    try:
+        return await run_in_threadpool(_evaluate_idea)
     except ValueError as e:
         return JSONResponse(status_code=400, content={"success": False, "error": str(e)})
     except Exception as e:
@@ -395,26 +466,39 @@ async def api_approve_and_generate(
 ):
     try:
         body = await request.json()
-        project_id = body.get("project_id")
-        if not project_id:
-            project_id = _default_project_id_for_request(request)
-        if not project_id:
-            return JSONResponse(
-                status_code=400,
-                content={"success": False, "error": "project_id is required"},
-            )
-        _require_project_access(request, project_id, "editor")
-        result = container.idea_lab.approve_and_generate_content(
-            idea_id=idea_id,
-            project_id=project_id,
-            feedback_manager=container.feedback_manager,
+    except Exception:
+        body = {}
+
+    project_id = body.get("project_id")
+    if not project_id:
+        # SQLite current-project read -- run off the event loop.
+        project_id = await run_in_threadpool(_default_project_id_for_request, request)
+    if not project_id:
+        return JSONResponse(
+            status_code=400,
+            content={"success": False, "error": "project_id is required"},
         )
-        return result
-    except ValueError as e:
-        return JSONResponse(status_code=400, content={"success": False, "error": str(e)})
-    except Exception as e:
-        print(f"Approve-and-generate failed for idea {idea_id}: {e}")
-        return {"success": False, "error": "Failed to approve and generate idea"}
+    _require_project_access(request, project_id, "editor")
+
+    # Cheap pre-flight (SQLite only) so unknown ideas keep the old 400
+    # semantics; the LLM generation itself runs as a queued job.
+    idea = await run_in_threadpool(container.idea_lab.get_content_idea, idea_id)
+    if idea is None:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "success": False,
+                "error": f"Content idea '{idea_id}' not found",
+            },
+        )
+
+    job = await run_in_threadpool(
+        container.job_queue.enqueue,
+        "approve_and_generate",
+        project_id=project_id,
+        payload={"project_id": project_id, "idea_id": idea_id},
+    )
+    return {"success": True, "async": True, "job_id": job["job_id"], "job": job}
 
 
 @router.delete("/api/ideas/ideas/{idea_id}")
@@ -423,7 +507,7 @@ async def api_delete_content_idea(
     idea_lab: Any = Depends(get_idea_lab),
 ):
     try:
-        deleted = idea_lab.delete_content_idea(idea_id)
+        deleted = await run_in_threadpool(idea_lab.delete_content_idea, idea_id)
         if not deleted:
             return JSONResponse(
                 status_code=404, content={"success": False, "error": "Not found"}
@@ -437,7 +521,7 @@ async def api_delete_content_idea(
 @router.post("/api/ideas/mining/trigger")
 async def api_mining_trigger(
     request: Request,
-    idea_lab: Any = Depends(get_idea_lab),
+    job_queue: Any = Depends(get_job_queue),
 ):
     try:
         body = await request.json()
@@ -446,7 +530,8 @@ async def api_mining_trigger(
 
     project_id = body.get("project_id")
     if not project_id:
-        project_id = _default_project_id_for_request(request)
+        # SQLite current-project read -- run off the event loop.
+        project_id = await run_in_threadpool(_default_project_id_for_request, request)
     if not project_id:
         return JSONResponse(
             status_code=400,
@@ -454,6 +539,12 @@ async def api_mining_trigger(
         )
     _require_project_access(request, project_id, "editor")
 
-    enrichment = idea_lab.enrich_all_pending(project_id)
-    ideas = idea_lab.generate_ideas_for_project(project_id)
-    return {"success": True, "enrichment": enrichment, "ideas": ideas}
+    # Enrichment (URL fetch + LLM) and idea generation (LLM) both run in the
+    # worker: enqueue a generate_ideas job with enrich=True.
+    job = await run_in_threadpool(
+        job_queue.enqueue,
+        "generate_ideas",
+        project_id=project_id,
+        payload={"project_id": project_id, "enrich": True},
+    )
+    return {"success": True, "async": True, "job_id": job["job_id"], "job": job}

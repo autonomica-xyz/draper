@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily Draper approval digest at 06:00 UTC
+Requires=draper-digest.service
+
+[Timer]
+# systemd accepts a timezone suffix; change UTC to your own if you prefer.
+OnCalendar=*-*-* 06:00:00 UTC
+Persistent=true
+Unit=draper-digest.service
+
+[Install]
+WantedBy=timers.target

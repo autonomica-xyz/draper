@@ -30,13 +30,28 @@ MAX_EXPORT_BYTES = 25 * 1024 * 1024
 MAX_CARD_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_EXPORTED_IMAGES = 20
 
+# Defaults for social visuals (X 1x1 punch / LI covers). Labeled teach
+# schematics stay on the HTML path (media/html_schematics) — do NOT mix Gamma
+# pages and HTML cards in one carousel.
+DEFAULT_GAMMA_BRANDING = ""  # no footer unless GAMMA_BRANDING is set
+DEFAULT_GAMMA_TEXT_MODE = "preserve"
+DEFAULT_GAMMA_TEXT_AMOUNT = "medium"
+DEFAULT_GAMMA_CARD_SPLIT = "auto"
+DEFAULT_GAMMA_IMAGE_SOURCE = "aiGenerated"
+DEFAULT_GAMMA_IMAGE_MODEL = "flux-1-quick"  # cheap when aiGenerated
+DEFAULT_CAROUSEL_IMAGE_STYLE = (
+    "Decorative abstract geometric shapes and soft gradients only. No readable "
+    "text, labels, or callouts inside images. No people, faces, padlocks, or "
+    "glowing server-rack / data-center stock."
+)
+
 
 class GammaAPIClient:
     """
     Client for Gamma.app public API v1.0
 
     Gamma generates visual presentations and social carousels from text content.
-    Requires GAMMA_APP_API_KEY environment variable.
+    Requires GAMMA_APP_API_KEY (or GAMMA_API_KEY / GAMMA_APP_KEY) env var.
 
     Usage:
         client = GammaAPIClient()
@@ -64,10 +79,14 @@ class GammaAPIClient:
         Initialize Gamma.app API client.
 
         Args:
-            api_key: Gamma API key. If not provided, uses GAMMA_APP_API_KEY env var.
+            api_key: Gamma API key. If not provided, uses GAMMA_APP_API_KEY,
+                GAMMA_API_KEY, or GAMMA_APP_KEY env var (in that order).
         """
         self.api_key = (
-            api_key or os.getenv("GAMMA_APP_API_KEY", "") or os.getenv("GAMMA_APP_KEY", "")
+            api_key
+            or os.getenv("GAMMA_APP_API_KEY", "")
+            or os.getenv("GAMMA_API_KEY", "")
+            or os.getenv("GAMMA_APP_KEY", "")
         )
         if not self.api_key:
             print("WARNING: GAMMA_APP_API_KEY not set - Gamma integration will not work")
@@ -84,12 +103,30 @@ class GammaAPIClient:
         platform: str = "linkedin",
         tone: str = "professional",
         language: str = "en",
+        export_as: Optional[str] = None,
+        theme_id: Optional[str] = None,
+        branding: Optional[str] = None,
+        additional_instructions: Optional[str] = None,
+        image_style: Optional[str] = None,
+        image_source: Optional[str] = None,
+        image_model: Optional[str] = None,
+        text_mode: Optional[str] = None,
+        audience: Optional[str] = None,
+        amount: Optional[str] = None,
+        card_split: Optional[str] = None,
     ) -> Dict:
         """
         Generate a social media carousel using Gamma.app.
 
+        Exposes Gamma knobs used for X 1x1 punch and LI covers
+        (``textMode``, ``audience``, ``amount``, ``imageOptions.model``).
+        Labeled teach schematics belong on the HTML path — do not mix Gamma
+        and HTML cards in one deck.
+
         Args:
-            content: Text content to turn into a carousel.
+            content: Text content to turn into a carousel. For structured
+                outlines use ``\n---\n`` between sections and pass
+                ``card_split="inputTextBreaks"``.
             title: Carousel title (prepended to content if provided).
             num_cards: Number of cards/slides (default 5).
             platform: Target platform - determines card dimensions.
@@ -98,6 +135,24 @@ class GammaAPIClient:
                       "stories" / "reels" -> 9x16
             tone: Text tone (professional, casual, formal).
             language: Language code (default "en").
+            export_as: Export format ("pdf" or "png"). Defaults to "pdf" for
+                LinkedIn and "png" otherwise: LinkedIn teach carousels MUST
+                publish as PDF document posts, not multi-PNG albums.
+            theme_id: Gamma themeId (env ``GAMMA_THEME_ID``). Omitted if empty.
+            branding: Footer branding text (default ``GAMMA_BRANDING``;
+                no footer when empty).
+            additional_instructions: Generation guidance (optional).
+            image_style: ``imageOptions.style`` when source is aiGenerated.
+            image_source: ``imageOptions.source`` (default aiGenerated).
+            image_model: ``imageOptions.model`` — defaults to ``flux-1-quick``
+                when source is aiGenerated (env ``GAMMA_IMAGE_MODEL``).
+            text_mode: ``textMode`` — preserve|generate|condense
+                (default preserve / ``GAMMA_TEXT_MODE``). Under preserve,
+                amount/tone/audience are lower priority per Gamma docs.
+            audience: ``textOptions.audience`` (useful with textMode=generate).
+            amount: ``textOptions.amount`` brief|medium|detailed|extensive.
+            card_split: ``cardSplit`` auto|inputTextBreaks (default auto).
+                Pass inputTextBreaks for ``---``-separated outlines.
 
         Returns:
             Dict with keys:
@@ -107,31 +162,89 @@ class GammaAPIClient:
         if not self.is_configured():
             return self._error_result("GAMMA_APP_API_KEY not configured")
 
+        if export_as is None:
+            export_as = "pdf" if platform.lower() == "linkedin" else "png"
+
         dimensions = PLATFORM_DIMENSIONS.get(platform.lower(), "4x5")
+
+        text_mode = (
+            text_mode
+            or os.getenv("GAMMA_TEXT_MODE")
+            or DEFAULT_GAMMA_TEXT_MODE
+        )
+        amount = (
+            amount
+            or os.getenv("GAMMA_TEXT_AMOUNT")
+            or DEFAULT_GAMMA_TEXT_AMOUNT
+        )
+        card_split = (
+            card_split
+            or os.getenv("GAMMA_CARD_SPLIT")
+            or DEFAULT_GAMMA_CARD_SPLIT
+        )
+        image_source = (
+            image_source
+            or os.getenv("GAMMA_IMAGE_SOURCE")
+            or DEFAULT_GAMMA_IMAGE_SOURCE
+        )
+        image_model = (
+            image_model
+            or os.getenv("GAMMA_IMAGE_MODEL")
+            or DEFAULT_GAMMA_IMAGE_MODEL
+        )
+        image_style = (
+            image_style
+            or os.getenv("GAMMA_IMAGE_STYLE")
+            or DEFAULT_CAROUSEL_IMAGE_STYLE
+        )
+        theme_id = theme_id or os.getenv("GAMMA_THEME_ID") or None
+        branding = branding if branding is not None else (
+            os.getenv("GAMMA_BRANDING") or DEFAULT_GAMMA_BRANDING
+        )
 
         input_text = content
         if title:
             input_text = f"{title}\n\n{content}"
 
-        payload = {
+        text_options: Dict = {
+            "amount": amount,
+            "tone": tone,
+            "language": language,
+        }
+        if audience:
+            text_options["audience"] = audience
+
+        image_options: Dict = {"source": image_source}
+        if image_source == "aiGenerated":
+            if image_model:
+                image_options["model"] = image_model
+            if image_style:
+                image_options["style"] = image_style
+
+        card_options: Dict = {"dimensions": dimensions}
+        if branding:
+            card_options["headerFooter"] = {
+                "bottomLeft": {"type": "text", "value": branding},
+                "bottomRight": {"type": "cardNumber"},
+            }
+
+        payload: Dict = {
             "inputText": input_text,
             "format": "social",
-            "textMode": "preserve",
+            "textMode": text_mode,
             "numCards": num_cards,
-            "cardSplit": "auto",
-            "cardOptions": {
-                "dimensions": dimensions,
-            },
-            "textOptions": {
-                "amount": "medium",
-                "tone": tone,
-                "language": language,
-            },
-            "imageOptions": {
-                "source": "aiGenerated",
-            },
-            "exportAs": "png",
+            "cardSplit": card_split,
+            "cardOptions": card_options,
+            "textOptions": text_options,
+            "imageOptions": image_options,
+            "exportAs": export_as,
         }
+        if title:
+            payload["title"] = title
+        if theme_id:
+            payload["themeId"] = theme_id
+        if additional_instructions:
+            payload["additionalInstructions"] = additional_instructions
 
         return await self._submit_and_poll(payload)
 
@@ -142,13 +255,24 @@ class GammaAPIClient:
         platform: str = "linkedin",
         tone: str = "professional",
         language: str = "en",
+        theme_id: Optional[str] = None,
+        branding: Optional[str] = None,
+        additional_instructions: Optional[str] = None,
+        image_style: Optional[str] = None,
+        image_source: Optional[str] = None,
+        image_model: Optional[str] = None,
+        text_mode: Optional[str] = None,
+        audience: Optional[str] = None,
+        amount: Optional[str] = None,
+        card_split: Optional[str] = None,
     ) -> Dict:
         """
         Generate a single-card visual prop image using Gamma.app.
 
         A visual prop is a single designed image that accompanies a social post.
         Uses Gamma's social format with numCards=1 to produce one card, then
-        exports as PNG for inline display.
+        exports as PNG for inline display. Forwards the same knobs as
+        ``generate_carousel`` (textMode / audience / amount / image model).
 
         Args:
             content: Text content for the visual.
@@ -156,10 +280,13 @@ class GammaAPIClient:
             platform: Target platform for dimensions.
             tone: Text tone.
             language: Language code.
+            Remaining kwargs: see ``generate_carousel``.
 
         Returns:
             Same dict shape as generate_carousel.
         """
+        # One-punch LinkedIn posts stay a single PNG image even though the
+        # carousel path defaults LinkedIn to PDF export.
         return await self.generate_carousel(
             content=content,
             title=title,
@@ -167,6 +294,17 @@ class GammaAPIClient:
             platform=platform,
             tone=tone,
             language=language,
+            export_as="png",
+            theme_id=theme_id,
+            branding=branding,
+            additional_instructions=additional_instructions,
+            image_style=image_style,
+            image_source=image_source,
+            image_model=image_model,
+            text_mode=text_mode,
+            audience=audience,
+            amount=amount,
+            card_split=card_split,
         )
 
     async def generate_infographic(
@@ -177,6 +315,13 @@ class GammaAPIClient:
         aspect_ratio: str = "4x5",
         tone: str = "professional",
         language: str = "en",
+        text_mode: Optional[str] = None,
+        audience: Optional[str] = None,
+        amount: Optional[str] = None,
+        image_source: Optional[str] = None,
+        image_model: Optional[str] = None,
+        image_style: Optional[str] = None,
+        theme_id: Optional[str] = None,
     ) -> Dict:
         """
         Generate an infographic using Gamma.app.
@@ -216,23 +361,43 @@ class GammaAPIClient:
             "bold": "Use bold, high-contrast design with strong typography and vibrant colors.",
         }
 
-        payload = {
+        text_mode = text_mode or os.getenv("GAMMA_TEXT_MODE") or DEFAULT_GAMMA_TEXT_MODE
+        amount = amount or os.getenv("GAMMA_TEXT_AMOUNT") or DEFAULT_GAMMA_TEXT_AMOUNT
+        image_source = (
+            image_source or os.getenv("GAMMA_IMAGE_SOURCE") or DEFAULT_GAMMA_IMAGE_SOURCE
+        )
+        image_model = (
+            image_model or os.getenv("GAMMA_IMAGE_MODEL") or DEFAULT_GAMMA_IMAGE_MODEL
+        )
+        image_style = image_style or os.getenv("GAMMA_IMAGE_STYLE")
+        theme_id = theme_id or os.getenv("GAMMA_THEME_ID") or None
+
+        text_options: Dict = {
+            "amount": amount,
+            "tone": tone,
+            "language": language,
+        }
+        if audience:
+            text_options["audience"] = audience
+
+        image_options: Dict = {"source": image_source}
+        if image_source == "aiGenerated":
+            if image_model:
+                image_options["model"] = image_model
+            if image_style:
+                image_options["style"] = image_style
+
+        payload: Dict = {
             "inputText": input_text,
             "format": "social",
-            "textMode": "preserve",
+            "textMode": text_mode,
             "numCards": 1,
             "cardSplit": "auto",
             "cardOptions": {
                 "dimensions": aspect_ratio,
             },
-            "textOptions": {
-                "amount": "medium",
-                "tone": tone,
-                "language": language,
-            },
-            "imageOptions": {
-                "source": "aiGenerated",
-            },
+            "textOptions": text_options,
+            "imageOptions": image_options,
             "additionalInstructions": (
                 f"Design this as an INFOGRAPHIC, not a simple social card. "
                 f"Include visual data representation: charts, icons, statistics with large numbers, "
@@ -244,6 +409,8 @@ class GammaAPIClient:
             ),
             "exportAs": "png",
         }
+        if theme_id:
+            payload["themeId"] = theme_id
 
         return await self._submit_and_poll(payload)
 

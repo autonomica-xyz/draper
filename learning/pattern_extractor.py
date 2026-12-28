@@ -18,11 +18,15 @@ from data.models import LearningPattern
 class PatternExtractor:
     """Extract learning patterns from content feedback"""
 
-    def __init__(self, base_dir: str = None):
-        if base_dir is None:
-            base_dir = str(Path(__file__).resolve().parent.parent)
-        self.base_dir = Path(base_dir)
-        self.data_dir = self.base_dir / "data"
+    def __init__(self, base_dir: str = None, data_dir: str = None):
+        if data_dir is not None:
+            self.data_dir = Path(data_dir)
+            self.base_dir = self.data_dir.parent
+        else:
+            if base_dir is None:
+                base_dir = str(Path(__file__).resolve().parent.parent)
+            self.base_dir = Path(base_dir)
+            self.data_dir = self.base_dir / "data"
 
     def extract_and_save_patterns(
         self,
@@ -155,7 +159,14 @@ class PatternExtractor:
             "no_value": "Content lacks clear value or insight",
             "formatting": f"Poor formatting/structure for {platform}",
             "tone_off": "Tone does not match brand voice",
-            "unclear": "Unclear messaging or confusing content"
+            "unclear": "Unclear messaging or confusing content",
+            # Extended review tags
+            "personal_voice": "Lacks authentic personal voice",
+            "invented_metrics": "Invented or unsupported metrics",
+            "brand_voice": "Does not match brand voice guidelines",
+            "soft_cta": "CTA too soft or missing",
+            "language": "Language or wording issues",
+            "off_theme": "Off-theme for brand pillars",
         }
 
         # Track which tags have been handled to avoid duplicates
@@ -283,7 +294,7 @@ class PatternExtractor:
     def _save_patterns(self, project_id: str, patterns: List[LearningPattern]):
         """Save patterns to SQLite via ProjectManager"""
         from projects.manager import ProjectManager
-        pm = ProjectManager()
+        pm = ProjectManager(data_dir=str(self.data_dir))
 
         if not pm.get_project(project_id):
             return
@@ -325,5 +336,5 @@ class PatternExtractor:
     def load_patterns_for_project(self, project_id: str) -> Dict:
         """Load all learning patterns for a project from SQLite"""
         from projects.manager import ProjectManager
-        pm = ProjectManager()
+        pm = ProjectManager(data_dir=str(self.data_dir))
         return pm.get_learning_patterns(project_id)

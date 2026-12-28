@@ -1,0 +1,19 @@
+[Unit]
+Description=Draper approval digest (pending replies + posts per project)
+After=network.target draper-dashboard.service
+
+[Service]
+Type=oneshot
+User=draper
+Group=draper
+WorkingDirectory=/opt/draper
+Environment=PATH=/opt/draper/.venv/bin:/usr/bin:/bin
+Environment=DRAPER_DATA_DIR=/opt/draper/data
+EnvironmentFile=-/etc/draper.env
+# Webhook delivery is opt-in: nothing is sent unless
+# DRAPER_DIGEST_WEBHOOK_URL is set in the environment file above.
+ExecStart=/opt/draper/.venv/bin/python -m cli digest --post
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

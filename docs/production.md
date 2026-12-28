@@ -53,8 +53,12 @@ The `draper-worker` service runs the background worker that continuously
 drains the job queue. It is required for the following dashboard behaviors
 to work without manual intervention:
 
-- `POST /api/generate {"async": true}` — async generation jobs are picked up
-  by the worker without calling `/api/jobs/run-next`.
+- `POST /api/generate` — generation jobs are enqueued by default and picked
+  up by the worker without calling `/api/jobs/run-next` (only an explicit
+  `{"sync": true}` request runs the batch inline, off the event loop).
+- Idea Lab LLM work (`/api/ideas/.../generate-ideas`, `generate-ideas-batch`,
+  `approve-and-generate`, `mining/trigger`) — same: queued as
+  `generate_ideas` / `approve_and_generate` jobs and drained by the worker.
 - Scheduled posts (`/schedule/{review_id}`) — the scheduled-publish job
   fires when due via the worker (the dashboard enqueues the job at schedule
   time with `available_at=scheduled_at`).
@@ -85,6 +89,27 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now draper-worker
 sudo systemctl status draper-worker
 ```
+
+## Optional Units
+
+| Unit | What it does |
+| --- | --- |
+| `draper-mcp.service` | Serves MCP over HTTP on `127.0.0.1:9000`. Set `DRAPER_MCP_RESOURCE_URL` to the public URL and proxy `/mcp` over TLS. It refuses to start without a bearer token. |
+| `draper-idea-mining.timer` | Queues Idea Lab mining, Monday to Friday at 06:00 UTC. |
+| `draper-analytics-sync.timer` | Queues `draper analytics sync` daily at 05:30 UTC. |
+| `draper-digest.timer` | Builds the approval digest daily at 06:00 UTC. It sends nothing unless `DRAPER_DIGEST_WEBHOOK_URL` is set. |
+
+Copy the `.service` file, plus the `.timer` file if there is one, then enable
+the timer (or `draper-mcp.service` itself):
+
+```bash
+sudo cp draper-analytics-sync.service draper-analytics-sync.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now draper-analytics-sync.timer
+```
+
+The mining and analytics timers only add jobs to the queue, so
+`draper-worker` must be running.
 
 ## Stuck-Job Recovery
 

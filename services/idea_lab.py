@@ -1,10 +1,12 @@
 """Idea Lab service — source material envelope validation, enrichment, and business logic."""
 
 import json
+import asyncio
+import re
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
 import httpx
@@ -13,6 +15,17 @@ from tenacity import retry, stop_after_attempt, wait_exponential
 
 from data.models import ContentIdea, SourceMaterial
 from data.sqlite_store import SQLiteStore
+from services.llm_provider_config import llm_extra_completion_kwargs
+from services.media_resolution import download_carousel_pdf_async
+from services.content_quality import (
+    BAN_PHRASE_RE,
+    FOUNDER_VOICE_RE,
+    INVENTED_PCT_RE,
+    content_fails_quality_gate,
+    founder_voice_guidance,
+    hard_ban_lines,
+    resolve_voice_ban_policy_from_store,
+)
 
 # ZAI Web Reader MCP endpoint for URL content extraction
 ZAI_READER_URL = "https://api.z.ai/api/mcp/web_reader/mcp"
@@ -21,6 +34,68 @@ ALLOWED_SOURCE_URL_SCHEMES = {"http", "https"}
 MAX_SOURCE_URL_LENGTH = 2048
 
 _PATTERNS_MISSING = object()
+
+
+def _sse_json_messages(body: str) -> List[Any]:
+    """Parse SSE-framed JSON-RPC messages (``data:`` lines) from a response body.
+
+    Streamable-HTTP MCP servers may answer with ``text/event-stream`` bodies
+    where each event carries one JSON-RPC message in its ``data:`` field.
+    Multi-line ``data:`` fields within an event are joined with newlines.
+    """
+    messages: List[Any] = []
+    for event_block in re.split(r"\r?\n\s*\r?\n", body or ""):
+        data_parts = []
+        for line in event_block.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("data:"):
+                data_parts.append(stripped[len("data:"):].strip())
+        payload = "\n".join(part for part in data_parts if part).strip()
+        if not payload:
+            continue
+        try:
+            messages.append(json.loads(payload))
+        except json.JSONDecodeError:
+            continue
+    return messages
+
+
+def _parse_mcp_response(resp: Any) -> Dict[str, Any]:
+    """Extract the JSON-RPC response message from an MCP streamable-HTTP response.
+
+    Handles both plain JSON bodies and SSE streams. When several SSE
+    messages are present, the last one carrying a ``result`` or ``error``
+    member (i.e. the response to our request, not server notifications)
+    wins.
+
+    Raises:
+        ValueError: If no JSON-RPC message can be parsed from the response.
+    """
+    content_type = ""
+    headers = getattr(resp, "headers", None)
+    if headers is not None:
+        try:
+            content_type = str(headers.get("content-type", "")).lower()
+        except Exception:
+            content_type = ""
+
+    if "text/event-stream" not in content_type:
+        try:
+            data = resp.json()
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass  # fall through to SSE parsing of the raw body
+
+    body = getattr(resp, "text", "") or ""
+    messages = _sse_json_messages(body)
+    for message in reversed(messages):
+        if isinstance(message, dict) and ("result" in message or "error" in message):
+            return message
+    for message in reversed(messages):
+        if isinstance(message, dict):
+            return message
+    raise ValueError("Could not parse ZAI Reader response (no JSON-RPC message found)")
 
 
 class IdeaLabService:
@@ -201,38 +276,91 @@ class IdeaLabService:
             max_tokens=max_tokens,
             num_retries=2,
             fallbacks=fallbacks,
+            **llm_extra_completion_kwargs(),
         )
-        return response.choices[0].message.content
+        content = response.choices[0].message.content
+        # Reasoning models (e.g. z.ai GLM) can spend the whole max_tokens budget
+        # on hidden reasoning and return an empty message.content; treat that as
+        # a failure so tenacity retries instead of saving an empty enrichment.
+        if content is None or not str(content).strip():
+            raise ValueError(
+                "LLM returned empty content (model may have spent max_tokens on reasoning)"
+            )
+        return content
 
     def _fetch_url_content(self, url: str) -> str:
-        """Fetch URL content via the ZAI Web Reader MCP endpoint.
+        """Fetch URL content via the Z.AI Web Reader MCP server (streamable HTTP).
 
-        Sends a JSON-RPC tools/call request to the ZAI Reader.
-        Returns the extracted text content, or raises on failure.
+        Speaks the MCP streamable-HTTP transport end to end:
+          1. JSON-RPC ``initialize`` request; capture the ``Mcp-Session-Id``
+             response header.
+          2. ``notifications/initialized`` notification (no id, no body).
+          3. ``tools/call`` for the ``webReader`` tool with ``{"url": ...}``.
+
+        Both plain-JSON and SSE (``data:`` line) responses are parsed.
+        Returns the extracted text content, or raises on failure (the
+        enrichment pipeline degrades gracefully on error).
         """
         api_key = os.getenv("ZAI_API_KEY", "")
         if not api_key:
             raise ValueError("ZAI_API_KEY not configured — cannot fetch URL content")
 
-        payload = {
-            "jsonrpc": "2.0",
-            "method": "tools/call",
-            "params": {
-                "name": "read_web_page",
-                "arguments": {"url": url},
-            },
-            "id": 1,
-        }
         headers = {
             "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
             "Authorization": f"Bearer {api_key}",
         }
 
         with httpx.Client(timeout=ZAI_READER_TIMEOUT) as client:
-            resp = client.post(ZAI_READER_URL, json=payload, headers=headers)
+            # --- 1. initialize: open the MCP session, capture the session id ---
+            init_payload = {
+                "jsonrpc": "2.0",
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "draper-idea-lab", "version": "1.0.0"},
+                },
+                "id": 1,
+            }
+            resp = client.post(ZAI_READER_URL, json=init_payload, headers=headers)
             resp.raise_for_status()
-            data = resp.json()
 
+            session_id = ""
+            resp_headers = getattr(resp, "headers", None)
+            if resp_headers is not None:
+                try:
+                    session_id = str(resp_headers.get("Mcp-Session-Id", "") or "").strip()
+                except Exception:
+                    session_id = ""
+
+            if session_id:
+                headers = dict(headers)
+                headers["Mcp-Session-Id"] = session_id
+
+            # --- 2. notifications/initialized: complete the MCP handshake ---
+            notify_payload = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+            resp = client.post(ZAI_READER_URL, json=notify_payload, headers=headers)
+            resp.raise_for_status()
+
+            # --- 3. tools/call webReader with the target URL ---
+            call_payload = {
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": {
+                    "name": "webReader",
+                    "arguments": {"url": url},
+                },
+                "id": 2,
+            }
+            resp = client.post(ZAI_READER_URL, json=call_payload, headers=headers)
+            resp.raise_for_status()
+            data = _parse_mcp_response(resp)
+
+        if isinstance(data.get("error"), dict):
+            raise ValueError(
+                f"ZAI Reader error: {data['error'].get('message', data['error'])}"
+            )
         # JSON-RPC response: result.content is a list of text blocks
         result = data.get("result", {})
         content_blocks = result.get("content", [])
@@ -449,11 +577,25 @@ class IdeaLabService:
     # ------------------------------------------------------------------
 
     def _load_brand_voice(self, project_id: str) -> str:
-        """Best-effort load of project brand voice markdown."""
+        """Best-effort load of project brand voice (KV then markdown file)."""
+        try:
+            kv_voice = self.store.get_project_value(project_id, "brand_voice", default="")
+        except Exception:
+            kv_voice = ""
+        if isinstance(kv_voice, str) and kv_voice.strip():
+            return kv_voice
         voice_path = Path(self.store.data_dir) / "projects" / project_id / "brand_voice.md"
         if voice_path.exists():
             return voice_path.read_text(encoding="utf-8")
         return ""
+
+    def _resolve_voice_ban_policy(self, project_id: str) -> Dict:
+        """Resolve per-project voice bans for Idea Lab prompts and the gate.
+
+        Delegates to ``services.content_quality`` so generate_content shares
+        the same defaults and settings overrides.
+        """
+        return resolve_voice_ban_policy_from_store(self.store, project_id)
 
     def _load_learning_patterns(self, project_id: str) -> str:
         """Best-effort load and format of project learning patterns.
@@ -510,8 +652,116 @@ class IdeaLabService:
             parts.append("Patterns to avoid:\n" + "\n".join(avoid[:10]))
         return "\n\n".join(parts)
 
-    def _build_idea_generation_prompt(self, material_record: Dict, project_id: str) -> str:
-        """Build the LLM prompt for generating content ideas from enriched material."""
+    # ------------------------------------------------------------------
+    # Idea-generation prompt hardening + light quality gate
+    # ------------------------------------------------------------------
+
+    _INVENTED_PCT_RE = INVENTED_PCT_RE
+    _BAN_PHRASE_RE = BAN_PHRASE_RE
+    _FOUNDER_VOICE_RE = FOUNDER_VOICE_RE
+
+    def _load_content_plan(self, project_id: str) -> str:
+        """Best-effort load of project content plan (KV then markdown file)."""
+        try:
+            md = self.store.get_project_value(project_id, "content_plan", default="")
+        except Exception:
+            md = ""
+        if isinstance(md, str) and md.strip():
+            return md
+        plan_path = Path(self.store.data_dir) / "projects" / project_id / "content_plan.md"
+        if plan_path.exists():
+            try:
+                return plan_path.read_text(encoding="utf-8")
+            except OSError:
+                return ""
+        return ""
+
+    @staticmethod
+    def _extract_learned_bans_section(brand_voice: str) -> str:
+        """Pull the auto learned-bans section out of brand_voice markdown."""
+        if not brand_voice:
+            return ""
+        try:
+            from learning.feedback_miner import LEARNED_SECTION_END, LEARNED_SECTION_HEADER
+        except Exception:
+            LEARNED_SECTION_HEADER = "## Learned from review feedback (auto)"
+            LEARNED_SECTION_END = "<!-- /learned-from-review-feedback -->"
+        start = brand_voice.find(LEARNED_SECTION_HEADER)
+        if start < 0:
+            alt = brand_voice.find("### Learned bans")
+            if alt < 0:
+                return ""
+            return brand_voice[alt : alt + 2500].strip()
+        end = brand_voice.find(LEARNED_SECTION_END, start)
+        if end < 0:
+            return brand_voice[start : start + 2500].strip()
+        return brand_voice[start : end + len(LEARNED_SECTION_END)].strip()
+
+    @staticmethod
+    def _source_text_for_gate(material_record: Dict) -> str:
+        """Join material fields used to ground allowed percentages."""
+        metadata = material_record.get("metadata_json", {}) or {}
+        key_points = metadata.get("key_points", []) or []
+        parts = [
+            material_record.get("text_content", "") or "",
+            material_record.get("note", "") or "",
+            material_record.get("title", "") or "",
+            "\n".join(str(p) for p in key_points),
+        ]
+        return "\n".join(parts)
+
+    @classmethod
+    def _idea_fails_quality_gate(
+        cls,
+        title: str,
+        hook_angle: str,
+        *,
+        source_text: str = "",
+        ban_founder_voice: bool = True,
+    ) -> Optional[str]:
+        """Return a short rejection reason, or None if the idea may land as draft.
+
+        Light pre-persist gate: invented %, hard ban phrases, and (when
+        ``ban_founder_voice``) founder I/my openers. Percentages are allowed
+        only when the exact substring appears in the source material text.
+        """
+        reason = content_fails_quality_gate(
+            title,
+            hook_angle,
+            source_text=source_text,
+            ban_founder_voice=ban_founder_voice,
+        )
+        if reason == "empty_content":
+            return "empty_title_hook"
+        return reason
+
+    @staticmethod
+    def _tags_for_mined_idea(
+        platforms: Optional[List[str]] = None, *, fresh: bool = False
+    ) -> List[str]:
+        """Platform + mining tags only — never inherit source-material tags."""
+        tags: List[str] = []
+        for p in platforms or []:
+            p_norm = str(p).strip().lower()
+            if p_norm and p_norm not in tags:
+                tags.append(p_norm)
+        if "mined" not in tags:
+            tags.append("mined")
+        if fresh and "fresh" not in tags:
+            tags.append("fresh")
+        return tags
+
+    def _build_idea_generation_prompt(
+        self, material_record: Dict, project_id: str, *, avoid_angles: Optional[List[str]] = None
+    ) -> str:
+        """Build the LLM prompt for generating content ideas from enriched material.
+
+        ``avoid_angles`` lists already-mined titles/hooks so recurring mining
+        passes are steered toward NEW angles instead of restating old ones.
+
+        Hard bans, content_plan topic mix, and brand_voice learned bans are
+        injected strongly so draft ideas stay on-voice and metric-honest.
+        """
         # Source material content
         text_content = material_record.get("text_content", "") or ""
         note = material_record.get("note", "") or ""
@@ -521,9 +771,11 @@ class IdeaLabService:
         key_points = metadata.get("key_points", [])
         auto_tags = metadata.get("auto_tags", [])
 
-        # Brand voice and learning patterns
+        policy = self._resolve_voice_ban_policy(project_id)
         brand_voice = self._load_brand_voice(project_id)
         learning_patterns = self._load_learning_patterns(project_id)
+        content_plan = self._load_content_plan(project_id)
+        learned_bans = self._extract_learned_bans_section(brand_voice)
 
         sections = []
         sections.append(
@@ -537,11 +789,52 @@ class IdeaLabService:
             '- "suggested_format": e.g. "thread", "single-post", "carousel", "long-form" (string)\n'
         )
 
+        # Invented-metrics and ban-phrase bans always apply; founder-voice and
+        # wrong-brand bans only where the per-project policy asks for them.
+        ban_lines = hard_ban_lines(policy)
+        # Idea Lab grounds numbers in the source material block below.
+        ban_lines[0] = (
+            "- Do NOT invent percentages, counts, dollar amounts, or other "
+            "metrics. Only use a number if that EXACT figure appears in the source material below."
+        )
+        sections.append(
+            "HARD BANS (must obey — reject any idea that violates these):\n" + "\n".join(ban_lines)
+        )
+
+        guidance = founder_voice_guidance(policy)
+        if guidance:
+            sections.append(guidance)
+
+        if learned_bans:
+            sections.append(
+                "Learned bans (must obey — from prior review feedback):\n"
+                + learned_bans[:2500]
+            )
+
         if brand_voice:
-            sections.append(f"Brand voice:\n{brand_voice[:2000]}")
+            voice_for_prompt = brand_voice
+            if learned_bans and learned_bans in brand_voice:
+                voice_for_prompt = brand_voice.replace(learned_bans, "").strip()
+            sections.append(f"Brand voice:\n{voice_for_prompt[:3500]}")
+
+        if content_plan:
+            sections.append(
+                "Content plan / topic mix (prefer these themes, pillars, and formats):\n"
+                + content_plan[:3000]
+            )
 
         if learning_patterns:
-            sections.append(f"Learning patterns from past content:\n{learning_patterns[:1500]}")
+            sections.append(
+                "Learning patterns from past content:\n" + learning_patterns[:2000]
+            )
+
+        if avoid_angles:
+            trimmed = [a.strip()[:140] for a in avoid_angles if a and a.strip()][:15]
+            if trimmed:
+                sections.append(
+                    "Angles already used for this project (do NOT repeat or closely "
+                    "paraphrase any of these):\n" + "\n".join(f"- {a}" for a in trimmed)
+                )
 
         source_parts = []
         if title:
@@ -558,6 +851,12 @@ class IdeaLabService:
             source_parts.append(f"Tags: {', '.join(auto_tags)}")
 
         sections.append("Source material:\n" + "\n\n".join(source_parts))
+
+        if avoid_angles:
+            sections.append(
+                "Each idea MUST take a materially different angle from every "
+                "already-used angle listed above."
+            )
 
         return "\n\n".join(sections)
 
@@ -610,54 +909,40 @@ class IdeaLabService:
                 "error": f"LLM call failed: {e}",
             }
 
-        # Strip markdown code fences
-        raw = raw.strip()
-        if raw.startswith("```"):
-            first_newline = raw.index("\n") if "\n" in raw else len(raw)
-            raw = raw[first_newline + 1 :]
-            if raw.endswith("```"):
-                raw = raw[:-3]
-            raw = raw.strip()
-
         # Parse JSON array
-        try:
-            ideas_data = json.loads(raw)
-        except json.JSONDecodeError:
-            # Try to find JSON array in the response
-            start = raw.find("[")
-            end = raw.rfind("]")
-            if start >= 0 and end > start:
-                try:
-                    ideas_data = json.loads(raw[start : end + 1])
-                except json.JSONDecodeError:
-                    return {
-                        "ideas": [],
-                        "count": 0,
-                        "error": "Failed to parse LLM response as JSON",
-                    }
-            else:
-                return {"ideas": [], "count": 0, "error": "Failed to parse LLM response as JSON"}
+        ideas_data = self._parse_ideas_json(raw)
+        if ideas_data is None:
+            return {"ideas": [], "count": 0, "error": "Failed to parse LLM response as JSON"}
 
-        if not isinstance(ideas_data, list):
-            return {"ideas": [], "count": 0, "error": "LLM response is not a JSON array"}
-
-        # Create ContentIdea records
+        # Create ContentIdea records (gate + no material-tag bleed)
+        policy = self._resolve_voice_ban_policy(project_id)
         created = []
         now = datetime.now(timezone.utc).isoformat()
+        source_text = self._source_text_for_gate(record)
         for idea_obj in ideas_data[:5]:
             if not isinstance(idea_obj, dict) or not idea_obj.get("title"):
                 continue
+            title_s = str(idea_obj.get("title", ""))
+            hook_s = str(idea_obj.get("hook_angle", ""))
+            if self._idea_fails_quality_gate(
+                title_s,
+                hook_s,
+                source_text=source_text,
+                ban_founder_voice=policy["ban_founder_voice"],
+            ):
+                continue
+            platforms = idea_obj.get("target_platforms", []) or []
             try:
                 idea = self.add_content_idea(
                     project_id=project_id,
-                    title=str(idea_obj.get("title", "")),
-                    hook_angle=str(idea_obj.get("hook_angle", "")),
-                    target_platforms=idea_obj.get("target_platforms", []),
+                    title=title_s,
+                    hook_angle=hook_s,
+                    target_platforms=platforms,
                     content_pillar=str(idea_obj.get("content_pillar", "")),
                     rationale=str(idea_obj.get("rationale", "")),
                     suggested_format=str(idea_obj.get("suggested_format", "")),
                     source_material_ids=[material_id],
-                    tags=record.get("tags", []) + (idea_obj.get("target_platforms", [])),
+                    tags=self._tags_for_mined_idea(platforms, fresh=False),
                     metadata={
                         "generation_status": "generated",
                         "generated_at": now,
@@ -698,6 +983,144 @@ class IdeaLabService:
 
         return counts
 
+    @staticmethod
+    def _normalize_angle_text(value: str) -> str:
+        """Collapse an angle/title to a comparable normalized form."""
+        return " ".join(
+            "".join(ch.lower() if ch.isalnum() else " " for ch in (value or "")).split()
+        )
+
+    @staticmethod
+    def _parse_ideas_json(raw: str) -> Optional[List[Any]]:
+        """Parse an LLM response into a list, tolerating markdown fences."""
+        raw = (raw or "").strip()
+        if raw.startswith("```"):
+            first_newline = raw.index("\n") if "\n" in raw else len(raw)
+            raw = raw[first_newline + 1 :]
+            if raw.endswith("```"):
+                raw = raw[:-3]
+            raw = raw.strip()
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            start = raw.find("[")
+            end = raw.rfind("]")
+            if start >= 0 and end > start:
+                try:
+                    parsed = json.loads(raw[start : end + 1])
+                except json.JSONDecodeError:
+                    return None
+            else:
+                return None
+        return parsed if isinstance(parsed, list) else None
+
+    def generate_fresh_ideas_for_project(
+        self, project_id: str, max_ideas: int = 5
+    ) -> List[Dict]:
+        """Mine NEW angles from every enriched material, including mined ones.
+
+        The one-shot guard in ``generate_ideas_from_material`` intentionally
+        stops re-mining a material, which makes scheduled weekday ticks silent
+        no-ops once every material has produced ideas once. This path — used by
+        the ``mine_ideas`` job for project-wide mining — feeds the model the
+        project's already-used angles and filters near-duplicate output before
+        persisting, so recurring ticks keep producing fresh ideas. Pending
+        materials are enriched first (best effort) so newly added sources
+        become minable without manual enrichment.
+        """
+        max_ideas = max(1, min(int(max_ideas), 20))
+        try:
+            self.enrich_all_pending(project_id=project_id)
+        except Exception as exc:
+            print(f"Pre-mining enrichment failed for {project_id}: {exc}")
+
+        existing = self.store.list_content_idea_records(project_id=project_id) or []
+        existing_titles = {
+            self._normalize_angle_text(i.get("title") or "") for i in existing
+        }
+        existing_titles.discard("")
+        existing_hooks = {
+            self._normalize_angle_text(i.get("hook_angle") or "") for i in existing
+        }
+        existing_hooks.discard("")
+        avoid: List[str] = [i.get("title") or "" for i in existing]
+        avoid += [i.get("hook_angle") or "" for i in existing]
+
+        policy = self._resolve_voice_ban_policy(project_id)
+        created: List[Dict] = []
+        now = datetime.now(timezone.utc).isoformat()
+        for record in self.store.list_source_material_records(project_id=project_id) or []:
+            if len(created) >= max_ideas:
+                break
+            meta = record.get("metadata_json", {}) or {}
+            if meta.get("enrichment_status") != "enriched":
+                continue
+            material_id = record.get("material_id")
+            if not material_id:
+                continue
+            prompt = self._build_idea_generation_prompt(
+                record, project_id, avoid_angles=avoid
+            )
+            try:
+                raw = self._call_llm_for_enrichment(prompt, max_tokens=2000)
+            except Exception as exc:
+                print(f"Fresh idea mining failed for {material_id}: {exc}")
+                continue
+            ideas_data = self._parse_ideas_json(raw)
+            if not ideas_data:
+                continue
+            batch_titles = set()
+            for idea_obj in ideas_data[:5]:
+                if len(created) >= max_ideas:
+                    break
+                if not isinstance(idea_obj, dict) or not idea_obj.get("title"):
+                    continue
+                title_norm = self._normalize_angle_text(str(idea_obj.get("title", "")))
+                hook_norm = self._normalize_angle_text(str(idea_obj.get("hook_angle", "")))
+                if not title_norm or title_norm in existing_titles:
+                    continue
+                if hook_norm and hook_norm in existing_hooks:
+                    continue
+                if title_norm in batch_titles:
+                    continue
+                title_s = str(idea_obj.get("title", ""))
+                hook_s = str(idea_obj.get("hook_angle", ""))
+                source_text = self._source_text_for_gate(record)
+                if self._idea_fails_quality_gate(
+                    title_s,
+                    hook_s,
+                    source_text=source_text,
+                    ban_founder_voice=policy["ban_founder_voice"],
+                ):
+                    continue
+                platforms = idea_obj.get("target_platforms") or []
+                try:
+                    idea = self.add_content_idea(
+                        project_id=project_id,
+                        title=title_s,
+                        hook_angle=hook_s,
+                        target_platforms=platforms,
+                        content_pillar=str(idea_obj.get("content_pillar", "")),
+                        rationale=str(idea_obj.get("rationale", "")),
+                        suggested_format=str(idea_obj.get("suggested_format", "")),
+                        source_material_ids=[material_id],
+                        tags=self._tags_for_mined_idea(platforms, fresh=True),
+                        metadata={
+                            "generation_status": "generated",
+                            "generated_at": now,
+                            "source_material_id": material_id,
+                            "mining_mode": "fresh",
+                        },
+                    )
+                except Exception:
+                    continue  # Skip individual idea creation failures
+                batch_titles.add(title_norm)
+                existing_titles.add(title_norm)
+                if hook_norm:
+                    existing_hooks.add(hook_norm)
+                created.append(idea)
+        return created
+
     def mine_ideas(
         self,
         project_id: str,
@@ -722,11 +1145,18 @@ class IdeaLabService:
         if source_material_id:
             result = self.generate_ideas_from_material(
                 material_id=source_material_id, project_id=project_id
-            )
-            ideas = (result or {}).get("ideas", []) or []
+            ) or {}
+            # Skip/error paths must not report pre-existing ideas as newly mined.
+            if result.get("skipped") or result.get("error"):
+                ideas = []
+            else:
+                ideas = result.get("ideas", []) or []
         else:
-            self.generate_ideas_for_project(project_id=project_id)
-            ideas = self.store.list_content_idea_records(project_id=project_id) or []
+            # Project-wide mining must keep producing NEW angles on recurring
+            # ticks; the fresh path dedupes against already-mined ideas.
+            ideas = self.generate_fresh_ideas_for_project(
+                project_id=project_id, max_ideas=max_ideas
+            )
 
         return ideas[:max_ideas]
 
@@ -881,8 +1311,6 @@ class IdeaLabService:
 
     def _clean_generated_content(self, content: str) -> str:
         """Strip prompt metadata lines and separators echoed back by the LLM."""
-        import re
-
         lines = content.strip().splitlines()
         cleaned = []
         started = False
@@ -998,6 +1426,7 @@ class IdeaLabService:
         idea_id: str,
         project_id: str,
         feedback_manager,
+        target_platforms: Optional[List[str]] = None,
     ) -> Dict:
         """Approve a content idea, generate platform-specific content via LLM,
         and create review records via FeedbackManager.
@@ -1007,6 +1436,8 @@ class IdeaLabService:
             project_id: The project context for brand voice and learning patterns.
             feedback_manager: A FeedbackManager instance (passed per-call to avoid
                 changing __init__ signature).
+            target_platforms: Optional override platforms; defaults to the idea's
+                target_platforms (or twitter+linkedin when empty).
 
         Returns:
             Dict with keys: success, idea_id, generated_platforms, review_ids, errors.
@@ -1038,9 +1469,13 @@ class IdeaLabService:
         metadata = dict(idea_record.get("metadata_json", {}) or {})
 
         # --- Determine target platforms ---
-        target_platforms = idea_record.get("target_platforms", []) or []
-        if not target_platforms:
-            target_platforms = ["twitter", "linkedin"]
+        if target_platforms:
+            platforms = [p for p in target_platforms if p]
+        else:
+            platforms = list(idea_record.get("target_platforms", []) or [])
+        if not platforms:
+            platforms = ["twitter", "linkedin"]
+        target_platforms = platforms
 
         # --- Generate content for each platform ---
         generated_platforms: List[str] = []
@@ -1136,8 +1571,8 @@ class IdeaLabService:
         if not gamma.is_configured():
             return {"success": False, "error": "Gamma.app not configured. Set GAMMA_APP_API_KEY."}
 
-        # Load review record
-        record = self.store.get_review_record(review_id)
+        # Load review record (SQLite read -- run off the event loop)
+        record = await asyncio.to_thread(self.store.get_review_record, review_id)
         if record is None:
             return {"success": False, "error": f"Review '{review_id}' not found"}
 
@@ -1161,9 +1596,10 @@ class IdeaLabService:
         archetype = None
 
         if structured:
-            # Use LLM to produce structured slide-by-slide copy
-            carousel_slides, archetype = self._build_structured_carousel(
-                content, title, pillar, topic, num_cards
+            # Use LLM to produce structured slide-by-slide copy (blocking LLM
+            # network call -- run off the event loop)
+            carousel_slides, archetype = await asyncio.to_thread(
+                self._build_structured_carousel, content, title, pillar, topic, num_cards
             )
             if carousel_slides:
                 carousel_input = self._slides_to_gamma_input(carousel_slides, title)
@@ -1180,8 +1616,11 @@ class IdeaLabService:
         )
 
         if result.get("success"):
-            # Attach media URLs to the review record
-            media = record.get("media", [])
+            # Attach media URLs to the review record. LinkedIn teach carousels
+            # must publish as a single PDF document,
+            # so archive the PDF export now; the PNG-zip path stays for
+            # non-LinkedIn platforms and as fallback when the PDF export
+            # truly fails.
             media_entry = {
                 "type": "carousel",
                 "gamma_url": result["gamma_url"],
@@ -1196,9 +1635,43 @@ class IdeaLabService:
                 media_entry["carousel_archetype"] = archetype
             if carousel_slides:
                 media_entry["slides"] = carousel_slides
-            media.append(media_entry)
-            record["media"] = media
-            self.store.save_review_record(record)
+
+            if platform.lower() == "linkedin":
+                data_dir = getattr(self.store, "data_dir", Path("data"))
+                pdf_path = await download_carousel_pdf_async(
+                    result["export_url"], result["generation_id"], data_dir
+                )
+                if pdf_path:
+                    media_entry["pdf_path"] = pdf_path
+                    media_entry["export_format"] = "pdf"
+                else:
+                    # Fallback only: keep PNG zip for reference. Publish still
+                    # refuses to attach N loose PNGs for LinkedIn carousels.
+                    try:
+                        image_paths = await gamma.download_card_images(
+                            export_url=result["export_url"],
+                            dest_dir=str(Path(data_dir) / "media"),
+                            generation_id=result["generation_id"],
+                        )
+                        media_entry["image_paths"] = image_paths
+                    except Exception as e:
+                        print(f"Warning: Gamma PNG fallback download failed: {e}")
+
+            # record["media"] may be a list (legacy IdeaLab shape) or a dict
+            # (ReviewAction.ATTACH_MEDIA shape with named slots like
+            # "visual_prop"); handle both without losing existing entries.
+            existing_media = record.get("media")
+            if isinstance(existing_media, dict):
+                carousels = list(existing_media.get("carousels") or [])
+                carousels.append(media_entry)
+                existing_media["carousels"] = carousels
+                record["media"] = existing_media
+            else:
+                carousels = [entry for entry in (existing_media or []) if isinstance(entry, dict)]
+                carousels.append(media_entry)
+                record["media"] = carousels
+            # SQLite write -- run off the event loop
+            await asyncio.to_thread(self.store.save_review_record, record)
 
         return result
 
@@ -1243,11 +1716,15 @@ class IdeaLabService:
             from generator.llm_content_generator import LLMContentGenerator
 
             generator = LLMContentGenerator()
+            # Lock the slides to the review's actual content: topic/title are
+            # often empty on review records, and without this the generator
+            # would invent a topic from the pillar (e.g. generic BTS bait).
             result = generator.generate_carousel_copy(
                 topic=topic or title or None,
                 archetype=None,  # auto-select
                 pillar=pillar or None,
                 num_slides=num_slides,
+                content=content,
             )
 
             slides = result.get("slides")

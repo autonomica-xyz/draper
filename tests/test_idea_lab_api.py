@@ -1195,6 +1195,30 @@ class TestApproveAndGenerateAPI:
             assert rec["post_data"]["publish_channel"] in {"twitter", "linkedin"}
             assert rec["post_data"]["platform"] in {"twitter", "linkedin"}
 
+    def test_target_platforms_override_argument(self, test_env):
+        """Optional target_platforms arg overrides the idea's stored platforms."""
+        client = test_env["client"]
+        dashboard = test_env["dashboard"]
+        idea_lab = dashboard.idea_lab
+
+        idea_data = self._create_idea(client, target_platforms=["linkedin"])
+        idea_id = idea_data["idea"]["idea_id"]
+
+        from feedback import FeedbackManager
+
+        fm = FeedbackManager(data_dir=test_env["data_dir"])
+        with self._mock_llm_content(idea_lab):
+            result = idea_lab.approve_and_generate_content(
+                idea_id=idea_id,
+                project_id=self.PROJECT_ID,
+                feedback_manager=fm,
+                target_platforms=["twitter"],
+            )
+
+        assert result["success"] is True
+        assert result["generated_platforms"] == ["twitter"]
+        assert len(result["review_ids"]) == 1
+
     def test_empty_target_platforms_defaults(self, test_env):
         """Idea with no target_platforms defaults to twitter+linkedin."""
         client = test_env["client"]

@@ -55,6 +55,9 @@ UNKNOWN_REVIEW = "UNKNOWN_REVIEW"
 UNKNOWN_ACTION = "UNKNOWN_ACTION"
 PROJECT_MISMATCH = "PROJECT_MISMATCH"
 PUBLISH_FAILED = "PUBLISH_FAILED"
+GATE_BLOCKED = "GATE_BLOCKED"
+SCHEDULE_SLOT_REQUIRED = "SCHEDULE_SLOT_REQUIRED"
+SCHEDULED_FIX_BLOCKED = "SCHEDULED_FIX_BLOCKED"
 
 
 class ReviewTransitionError(Exception):
@@ -135,6 +138,7 @@ class ReviewWorkflowService:
         platform: Optional[str] = None,
         media: Optional[dict] = None,
         actor=None,
+        use_next_slot: bool = False,
     ) -> ReviewRecord:
         """Validate and apply a single review-state transition.
 
@@ -170,7 +174,13 @@ class ReviewWorkflowService:
         try:
             from_status = ReviewStatus(from_status_str)
         except ValueError:
-            from_status = ReviewStatus.PENDING_REVIEW
+            raise ReviewTransitionError(
+                INVALID_TRANSITION,
+                review_id=review_id,
+                action=review_action.value,
+                from_status=from_status_str,
+                message=f"Unknown review status: {from_status_str}",
+            )
 
         actor_project_id = getattr(actor, "project_id", None)
         record_project_id = record.get("project_id")
@@ -215,6 +225,7 @@ class ReviewWorkflowService:
                 scheduled_date=scheduled_date,
                 provider_name=provider_name,
                 platform=platform,
+                use_next_slot=use_next_slot,
             )
         elif review_action is ReviewAction.PUBLISH:
             from_status_before = from_status.value
@@ -222,6 +233,9 @@ class ReviewWorkflowService:
         elif review_action is ReviewAction.ATTACH_MEDIA:
             from_status_before = from_status.value
             self._apply_attach_media(record, media=media)
+        elif review_action is ReviewAction.UNQUARANTINE:
+            from_status_before = from_status.value
+            self._apply_unquarantine(record, feedback)
         else:
             raise ReviewTransitionError(
                 UNKNOWN_ACTION,
@@ -245,8 +259,126 @@ class ReviewWorkflowService:
                 "tags_count": tags_count,
             },
         )
+        audit_action = {
+            ReviewAction.APPROVE: "approve",
+            ReviewAction.DECLINE: "decline",
+            ReviewAction.NEEDS_WORK: "request_fix",
+            ReviewAction.SCHEDULE: "schedule",
+            ReviewAction.PUBLISH: "publish",
+            ReviewAction.UNQUARANTINE: "unquarantine",
+        }.get(review_action)
+        if audit_action:
+            try:
+                from services.audit_log import actor_from_principal, record_audit_event
+
+                store = getattr(self.feedback_manager, "store", None)
+                actor_info = actor_from_principal(actor) if actor is not None else None
+                record_audit_event(
+                    store,
+                    action=audit_action,
+                    project_id=record.get("project_id"),
+                    review_id=review_id,
+                    actor=actor_info,
+                    from_status=from_status_before,
+                    to_status=to_status_str,
+                    metadata={"workflow_action": review_action.value},
+                )
+            except Exception as exc:
+                _logger.warning("audit log write failed: %s", exc)
 
         return ReviewRecord.from_dict(record)
+
+    def prepare_scheduled_fix(
+        self,
+        review_id: str,
+        *,
+        unschedule_first: bool = False,
+        in_place: bool = False,
+        content: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Make a scheduled item safe to revise.
+
+        ``unschedule_first=True`` deletes the downstream Typefully draft, then
+        moves the record to ``approved`` so a later needs-work/fix cycle cannot
+        double-post. ``in_place=True`` keeps the scheduled slot and patches the
+        existing draft. Either flag is required; a bare reset is refused.
+        """
+        record = self.feedback_manager._load_review_record(review_id)
+        if record is None:
+            raise ReviewTransitionError(
+                UNKNOWN_REVIEW,
+                review_id=review_id,
+                message=f"Unknown review_id: {review_id}",
+            )
+        status = record.get("status", "pending_review")
+        if status != "scheduled":
+            return {"success": True, "status": status, "action": "noop"}
+        if not unschedule_first and not in_place:
+            raise ReviewTransitionError(
+                SCHEDULED_FIX_BLOCKED,
+                review_id=review_id,
+                from_status=status,
+                action="request_fix",
+                message=(
+                    "Refusing to reset a scheduled item to pending_review. "
+                    "Pass unschedule_first=True to delete the downstream draft, "
+                    "or in_place=True to update the existing slot."
+                ),
+            )
+        if unschedule_first and in_place:
+            raise ReviewTransitionError(
+                SCHEDULED_FIX_BLOCKED,
+                review_id=review_id,
+                from_status=status,
+                action="request_fix",
+                message="Pass only one of unschedule_first or in_place",
+            )
+        if in_place:
+            if content is not None:
+                post_data = record.get("post_data") or {}
+                post_data["content"] = content
+                record["post_data"] = post_data
+            self._enforce_publish_safety(record, "in_place_update")
+            updater = getattr(self.publishing_service, "update_scheduled_draft", None)
+            if callable(updater):
+                result = updater(record)
+                if not result.get("success"):
+                    raise ReviewTransitionError(
+                        PUBLISH_FAILED,
+                        review_id=review_id,
+                        action="in_place_update",
+                        from_status=status,
+                        message=result.get("error") or "In-place draft update failed",
+                    )
+            record["status"] = "scheduled"
+            self._persist(review_id, record)
+            return {"success": True, "status": "scheduled", "action": "in_place"}
+
+        unscheduler = getattr(self.publishing_service, "unschedule_record", None)
+        if callable(unscheduler):
+            result = unscheduler(record)
+            if not result.get("success"):
+                raise ReviewTransitionError(
+                    PUBLISH_FAILED,
+                    review_id=review_id,
+                    action="unschedule",
+                    from_status=status,
+                    message=result.get("error") or "Unschedule failed",
+                )
+        record["status"] = "pending_review"
+        record.pop("scheduled_at", None)
+        record.pop("draft_id", None)
+        record.pop("draft_url", None)
+        record["unscheduled_at"] = datetime.now(timezone.utc).isoformat()
+        self._record_history(
+            record,
+            from_status_str="scheduled",
+            to_status_str="pending_review",
+            feedback="Unscheduled before fix",
+            learning_tags=[],
+        )
+        self._persist(review_id, record)
+        return {"success": True, "status": "pending_review", "action": "unschedule_first"}
 
     def apply_auto_fix(
         self,
@@ -335,6 +467,10 @@ class ReviewWorkflowService:
                 ),
             )
 
+        # Preserve attached media (e.g. LinkedIn carousel PDF references)
+        # across the rewrite: content changes, media must survive.
+        media_before_fix = record.get("media")
+
         post_data = record.get("post_data") or {}
         post_data["content"] = fix.get("content", post_data.get("content", ""))
         record["post_data"] = post_data
@@ -358,6 +494,8 @@ class ReviewWorkflowService:
         )
         record["fix_history"] = fix_history
         record["status"] = "pending_review"
+        if media_before_fix is not None:
+            record["media"] = media_before_fix
         record.pop("auto_fix_status", None)
 
         self._persist(review_id, record)
@@ -386,10 +524,16 @@ class ReviewWorkflowService:
         if record is None:
             return None
 
+        # Preserve attached media on the fail path too: the fix was skipped,
+        # so nothing about media may change.
+        media_before = record.get("media")
+
         record["auto_fix_status"] = "skipped"
         record["auto_fix_skip_reason"] = reason
         if error:
             record["auto_fix_error"] = error[:500]
+        if media_before is not None:
+            record["media"] = media_before
         self._persist(review_id, record)
         return ReviewRecord.from_dict(record)
 
@@ -403,12 +547,22 @@ class ReviewWorkflowService:
         auto_fix_applied: bool = False,
     ) -> None:
         """Append a typed FeedbackHistoryEntry to record['feedback_history']."""
+        learning_tags = list(learning_tags or [])
+        # Replies carry a kind=reply tag so feedback mining can separate
+        # reply feedback from post feedback (Phase 1 replies-as-growth-lever).
+        post_data = record.get("post_data") or {}
+        if (
+            post_data.get("content_type") == "reply"
+            or post_data.get("reply_to_url")
+            or post_data.get("kind") == "reply"
+        ) and "kind=reply" not in learning_tags:
+            learning_tags.append("kind=reply")
         entry = FeedbackHistoryEntry(
             timestamp=datetime.now(timezone.utc).isoformat(),
             from_status=from_status_str,
             to_status=to_status_str,
             feedback=feedback,
-            learning_tags=list(learning_tags or []),
+            learning_tags=learning_tags,
             auto_fix_applied=auto_fix_applied,
         )
         history = record.get("feedback_history") or []
@@ -441,8 +595,25 @@ class ReviewWorkflowService:
         """Delegate to FeedbackManager's private single-record save method."""
         self.feedback_manager._save_review_record(review_id, record)
 
+    def _enforce_publish_safety(self, record: dict, action: str) -> None:
+        from services.publish_safety import attach_safety_findings, evaluate_publish_safety
+
+        store = getattr(self.feedback_manager, "store", None)
+        safety = evaluate_publish_safety(record, store=store)
+        attach_safety_findings(record, safety)
+        if not safety.get("ok"):
+            self._persist(record.get("review_id", ""), record)
+            raise ReviewTransitionError(
+                GATE_BLOCKED,
+                review_id=record.get("review_id"),
+                action=action,
+                from_status=record.get("status"),
+                message=safety.get("reason") or "Pre-publish gate blocked this draft",
+            )
+
     def _apply_approve(self, record: dict, feedback: str, explicit_tags: str) -> None:
         """Mark approved, append history, extract positive patterns. No provider call."""
+        self._enforce_publish_safety(record, "approve")
         from_status_str = record.get("status", "pending_review")
         tags = merge_tags(
             explicit_tags,
@@ -529,6 +700,7 @@ class ReviewWorkflowService:
         scheduled_date: Optional[str],
         provider_name: Optional[str],
         platform: Optional[str],
+        use_next_slot: bool = False,
     ) -> None:
         """Call publishing_service.publish_record; on success mark scheduled.
 
@@ -538,6 +710,36 @@ class ReviewWorkflowService:
         """
         original_status = record.get("status", "approved")
         review_id = record.get("review_id", "")
+        self._enforce_publish_safety(record, "schedule")
+        if self._is_reply_record(record):
+            from services.reply_handoff import REPLY_MODE_HANDOFF, load_reply_mode
+
+            store = getattr(self.feedback_manager, "store", None)
+            project_id = record.get("project_id") or (record.get("post_data") or {}).get(
+                "project_id"
+            )
+            project_manager = None
+            try:
+                from services.project_service import ProjectService
+
+                data_dir = getattr(store, "data_dir", None)
+                if data_dir:
+                    project_manager = ProjectService(data_dir=str(data_dir))
+            except Exception:
+                project_manager = None
+            if load_reply_mode(project_manager, project_id or "") == REPLY_MODE_HANDOFF:
+                self._fallback_reply_handoff(record, result=None)
+                return
+        if not scheduled_date and not use_next_slot:
+            raise ReviewTransitionError(
+                SCHEDULE_SLOT_REQUIRED,
+                review_id=review_id,
+                action="schedule",
+                from_status=original_status,
+                message=(
+                    "Scheduling requires an explicit scheduled_date or use_next_slot=True"
+                ),
+            )
 
         try:
             attempt = self.publishing_service.publish_record(
@@ -545,7 +747,7 @@ class ReviewWorkflowService:
                 provider_name=provider_name,
                 platform=platform,
                 scheduled_at=scheduled_date,
-                schedule_next_slot=not bool(scheduled_date),
+                schedule_next_slot=bool(use_next_slot) and not bool(scheduled_date),
             )
         except Exception as exc:
             record["status"] = original_status
@@ -560,7 +762,28 @@ class ReviewWorkflowService:
             )
 
         result = attempt.result
+        if (not result.success) and self._reply_schedule_blocked(record, result):
+            self._fallback_reply_handoff(record, result)
+            return
         if result.success:
+            # Never mark a reply scheduled when the provider only created a draft
+            # or the project is in handoff mode.
+            provider = str(getattr(result, "provider", "") or "").lower()
+            platform = str((record.get("post_data") or {}).get("platform") or "").lower()
+            typefully_x_reply = provider in {"", "typefully"} and platform in {
+                "",
+                "twitter",
+                "x",
+            }
+            if self._is_reply_record(record) and typefully_x_reply and not result.scheduled:
+                record["status"] = original_status if original_status != "scheduled" else "approved"
+                if result.draft_id:
+                    record["draft_id"] = result.draft_id
+                if result.url:
+                    record["draft_url"] = result.url
+                record.pop("scheduled_at", None)
+                self._persist(review_id, record)
+                return
             record["status"] = "scheduled"
             record["published_via"] = result.provider
             record["scheduled_at"] = (
@@ -622,6 +845,19 @@ class ReviewWorkflowService:
         record["published_at"] = datetime.now(timezone.utc).isoformat()
         self._persist(record.get("review_id", ""), record)
 
+    def _apply_unquarantine(self, record: dict, feedback: str) -> None:
+        """Move a quarantined draft back to pending_review for human review."""
+        record["status"] = "pending_review"
+        record.pop("quarantined", None)
+        self._record_history(
+            record,
+            from_status_str="quarantined",
+            to_status_str="pending_review",
+            feedback=feedback or "Unquarantined for review",
+            learning_tags=[],
+        )
+        self._persist(record.get("review_id", ""), record)
+
     def _apply_attach_media(self, record: dict, *, media: Optional[dict]) -> None:
         """Update the record's media dict without changing status."""
         existing_media = record.get("media") or {}
@@ -631,6 +867,56 @@ class ReviewWorkflowService:
             existing_media.update(media)
         record["media"] = existing_media
         self._persist(record.get("review_id", ""), record)
+
+    def _is_reply_record(self, record: dict) -> bool:
+        post_data = record.get("post_data") or {}
+        return bool(
+            post_data.get("content_type") == "reply"
+            or post_data.get("reply_to_url")
+            or post_data.get("reply_to_post_id")
+            or post_data.get("kind") == "reply"
+        )
+
+    def _reply_schedule_blocked(self, record: dict, result) -> bool:
+        if not self._is_reply_record(record):
+            return False
+        from services.reply_handoff import is_reply_publish_blocked
+
+        return is_reply_publish_blocked(
+            getattr(result, "error", None),
+            getattr(result, "error_code", None),
+        )
+
+    def _fallback_reply_handoff(self, record: dict, result) -> None:
+        from services.reply_handoff import ReplyHandoffService
+
+        store = getattr(self.feedback_manager, "store", None)
+        project_id = record.get("project_id") or (record.get("post_data") or {}).get(
+            "project_id"
+        )
+        project_manager = None
+        try:
+            from services.project_service import ProjectService
+
+            data_dir = getattr(store, "data_dir", None)
+            if data_dir:
+                project_manager = ProjectService(data_dir=str(data_dir))
+        except Exception:
+            project_manager = None
+        handoff = ReplyHandoffService(
+            store=store,
+            project_manager=project_manager,
+            feedback_manager=self.feedback_manager,
+            publishing_service=self.publishing_service,
+        )
+        record["scheduling_error"] = getattr(result, "error", None) if result is not None else None
+        if record.get("status") == "scheduled":
+            record["status"] = "approved"
+        record.pop("scheduled_at", None)
+        handoff.route_to_handoff(
+            record,
+            why="Typefully blocked reply scheduling (x_policy_reply_publish_blocked)",
+        )
 
     def _emit_event(
         self,

@@ -16,7 +16,7 @@ if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
 import re
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 
 _METADATA_PATTERN = re.compile(
@@ -173,13 +173,26 @@ class AutoFixEngine:
             except Exception:
                 pass
 
-        # Build fix prompt
+        # Build fix prompt (include per-project HARD BANS + content_plan)
+        content_plan = ""
+        settings: Dict = {}
+        if project:
+            try:
+                settings = pm.get_project_settings(project_id) or {}
+            except Exception:
+                settings = {}
+            try:
+                content_plan = pm.get_content_plan(project_id) or ""
+            except Exception:
+                content_plan = ""
         prompt = self._build_fix_prompt(
             original_content,
             feedback,
             platform,
             content_type,
-            brand_voice
+            brand_voice,
+            settings=settings,
+            content_plan=content_plan or "",
         )
 
         fixed_content = None
@@ -223,7 +236,9 @@ class AutoFixEngine:
         feedback: str,
         platform: str,
         content_type: str,
-        brand_voice: str
+        brand_voice: str,
+        settings: Optional[Dict] = None,
+        content_plan: str = "",
     ) -> str:
         """Build prompt for LLM to fix content.
 
@@ -232,6 +247,21 @@ class AutoFixEngine:
         engagement guidance. Structure (e.g. carousel slides) is preserved
         unless the feedback explicitly says otherwise.
         """
+        from services.content_quality import (
+            hard_ban_section,
+            resolve_voice_ban_policy,
+        )
+
+        policy = resolve_voice_ban_policy(settings)
+        ban_block = hard_ban_section(policy, include_generation_extras=True)
+        plan_block = ""
+        if content_plan and str(content_plan).strip():
+            plan_block = (
+                "\n# CONTENT PLAN (SECONDARY — obey themes; feedback still wins)\n"
+                + str(content_plan).strip()[:3000]
+                + "\n"
+            )
+
         return f"""You are an expert content editor. Fix the following {content_type} for {platform} based on feedback.
 
 # FEEDBACK (SOURCE OF TRUTH — HARD CONSTRAINTS)
@@ -245,6 +275,8 @@ The feedback below is authoritative. Every instruction, restriction, and factual
 # BRAND VOICE GUIDELINES (SECONDARY)
 Brand voice is SECONDARY to the explicit fact/rewrite constraints in the feedback. Where they conflict, the feedback wins.
 {brand_voice[:1000] if brand_voice else "Professional but conversational"}
+{plan_block}
+{ban_block}
 
 # HARD RULES
 1. OBEY THE FEEDBACK EXACTLY. It overrides every generic rule below.

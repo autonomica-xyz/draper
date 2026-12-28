@@ -9,16 +9,20 @@ The functions previously nested inside ``main()`` as closures over
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
+
+from urllib.parse import parse_qs
 
 from fastapi.requests import Request
 from fastapi.responses import JSONResponse, RedirectResponse
+from starlette.concurrency import run_in_threadpool
 
 from services.access_control import (
     AccessDeniedError,
     DashboardAccessPolicy,
     Principal,
 )
+from services.audit_log import actor_from_principal, set_audit_actor
 
 if TYPE_CHECKING:
     from dashboard.app_container import AppContainer
@@ -165,6 +169,81 @@ async def _json_body_for_authz(request: Request) -> Dict:
         return {}
 
 
+async def _request_payload_for_authz(request: Request) -> Dict:
+    """Parse JSON or form bodies without consuming them for the route."""
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "application/json" in content_type:
+        return await _json_body_for_authz(request)
+    body_bytes = await request.body()
+
+    async def receive():
+        return {"type": "http.request", "body": body_bytes, "more_body": False}
+
+    request._receive = receive
+    if not body_bytes:
+        return {}
+    if "application/x-www-form-urlencoded" in content_type or "multipart/form-data" in content_type:
+        try:
+            parsed = parse_qs(body_bytes.decode("utf-8"), keep_blank_values=True)
+            return {key: values[-1] if values else "" for key, values in parsed.items()}
+        except Exception:
+            return {}
+    return {}
+
+
+def _truthy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def ideas_scope_blocks_request(path: str, method: str) -> bool:
+    """True when an ideas-scope token must be refused on this dashboard route."""
+    method = method.upper()
+    parts = [part for part in path.split("/") if part]
+    if method == "POST" and parts[:2] == ["api", "content"] and len(parts) >= 4 and parts[3] == "unquarantine":
+        return True
+    if path in {"/api/weekly-approval-pack", "/api/audit-log"}:
+        return True
+    if path.startswith("/api/analytics/") or path == "/api/generate/long-form":
+        return True
+    return False
+
+
+def draft_only_blocks_request(path: str, method: str, payload: Optional[Dict] = None) -> bool:
+    """True when a draft-only token must be refused on this dashboard mutation."""
+    if method.upper() != "POST":
+        return False
+    payload = payload or {}
+    parts = [part for part in path.split("/") if part]
+    if path == "/api/publish":
+        return True
+    if parts[:2] == ["api", "content"] and len(parts) >= 4 and parts[3] == "schedule":
+        return True
+    if parts[:2] == ["api", "replies"] and len(parts) >= 4 and parts[3] == "schedule":
+        return True
+    if parts[:2] == ["api", "quotes"] and len(parts) >= 4 and parts[3] == "schedule":
+        return True
+    if parts[:1] == ["schedule"]:
+        return True
+    if parts[:2] == ["api", "content"] and len(parts) >= 4 and parts[3] == "approve":
+        return _truthy(payload.get("publish"))
+    if parts[:1] == ["approve"]:
+        return _truthy(payload.get("publish"))
+    if (
+        len(parts) >= 5
+        and parts[:2] == ["api", "projects"]
+        and parts[3] == "nostr"
+        and parts[4] in {"signing-requests", "publish-due"}
+    ):
+        return True
+    if path in {"/nostr/publish-due", "/nostr/publish-all", "/nostr/publish-note"}:
+        return True
+    if method.upper() == "POST" and path.startswith("/api/analytics/"):
+        return True
+    return False
+
+
 async def infer_project_authz(request: Request) -> tuple[Optional[str], str, bool]:
     """Return (project_id, required_role, global_admin_only)."""
     method = request.method.upper()
@@ -219,7 +298,11 @@ async def infer_project_authz(request: Request) -> tuple[Optional[str], str, boo
 
     if path_parts[:2] == ["api", "content"] and len(path_parts) >= 3:
         action = path_parts[3] if len(path_parts) > 3 else ""
-        required = "publisher" if action in {"approve", "reject", "schedule"} else role
+        required = (
+            "publisher"
+            if action in {"approve", "reject", "schedule"}
+            else ("editor" if action == "unquarantine" else role)
+        )
         return _resource_project_id(request, "review", path_parts[2]), required, False
 
     if path == "/api/publish":
@@ -302,6 +385,34 @@ async def infer_project_authz(request: Request) -> tuple[Optional[str], str, boo
             False,
         )
 
+    if path.startswith("/api/analytics/") or path in {
+        "/api/audit-log",
+        "/api/weekly-approval-pack",
+        "/api/generate/long-form",
+        "/api/ideas/gsc-opportunities",
+    }:
+        body = {}
+        if method in {"POST", "PUT", "PATCH"}:
+            body = await _json_body_for_authz(request)
+        project_id = (
+            request.query_params.get("project_id")
+            or body.get("project_id")
+            or _default_project_id_for_request(request)
+        )
+        if path in {"/api/audit-log", "/api/weekly-approval-pack"} and not project_id:
+            principal = _request_principal(request)
+            if principal.is_admin:
+                return "*", "viewer", False
+            if len(principal.project_ids) == 1:
+                return principal.project_ids[0], "viewer", False
+            if principal.project_ids:
+                return "*", "viewer", False
+            return None, "viewer", False
+        required = "viewer" if method == "GET" else (
+            "publisher" if path.startswith("/api/analytics/") else "editor"
+        )
+        return project_id, required, False
+
     if path == "/api/status":
         return (
             request.query_params.get("project_id")
@@ -372,15 +483,34 @@ class AuthMiddleware:
                 mcp_enabled=True,
             )
             request.state.auth_transport = ""
+            set_audit_actor(actor_from_principal(request.state.principal, transport="cookie"))
             return await call_next(request)
 
         token, source = access_policy.extract_token_with_source(
             request.headers, request.cookies
         )
-        principal = access_policy.authenticate(token, container.store)
+        principal = await run_in_threadpool(access_policy.authenticate, token, container.store)
         if principal:
             request.state.principal = principal
             request.state.auth_transport = source
+            set_audit_actor(actor_from_principal(principal, transport=source or ""))
+            scope = getattr(principal, "mcp_scope", "full")
+            if scope == "ideas" and ideas_scope_blocks_request(
+                request.url.path, request.method
+            ):
+                message = (
+                    "ideas-scope tokens cannot unquarantine content"
+                    if request.url.path.rstrip("/").endswith("/unquarantine")
+                    else "ideas-scope tokens cannot perform this action"
+                )
+                return _json_error(403, message)
+            if scope == "draft-only":
+                payload = await _request_payload_for_authz(request)
+                if draft_only_blocks_request(request.url.path, request.method, payload):
+                    return _json_error(
+                        403,
+                        "draft-only tokens cannot schedule or publish",
+                    )
             if principal.is_scoped:
                 try:
                     project_id, required_role, admin_only = await infer_project_authz(request)

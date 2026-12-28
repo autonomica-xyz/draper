@@ -135,7 +135,9 @@ class TestReviewWorkflowServiceContract:
         review_id = _seed_pending_review(service)
         service.transition(review_id, ReviewAction.APPROVE, feedback="ok")
 
-        record = service.transition(review_id, ReviewAction.SCHEDULE, feedback="go")
+        record = service.transition(
+            review_id, ReviewAction.SCHEDULE, feedback="go", use_next_slot=True
+        )
 
         assert record.status == ReviewStatus.SCHEDULED
         publishing_service.publish_record.assert_called_once()
@@ -162,7 +164,9 @@ class TestReviewWorkflowServiceContract:
         service.transition(review_id, ReviewAction.APPROVE, feedback="ok")
 
         with pytest.raises(ReviewTransitionError) as exc_info:
-            service.transition(review_id, ReviewAction.SCHEDULE, feedback="go")
+            service.transition(
+                review_id, ReviewAction.SCHEDULE, feedback="go", use_next_slot=True
+            )
 
         assert exc_info.value.code == PUBLISH_FAILED
         stored = service.feedback_manager._load_review_record(review_id)
@@ -249,7 +253,7 @@ class TestReviewWorkflowServiceContract:
         service = _build_service(tmp_path, publishing_service=publishing_service)
         review_id = _seed_pending_review(service)
         service.transition(review_id, ReviewAction.APPROVE)
-        service.transition(review_id, ReviewAction.SCHEDULE)
+        service.transition(review_id, ReviewAction.SCHEDULE, use_next_slot=True)
         publishing_service.reset_mock()
 
         record = service.transition(review_id, ReviewAction.PUBLISH)

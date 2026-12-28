@@ -42,30 +42,24 @@ class TestMineIdeasWithSourceMaterial:
 
 
 class TestMineIdeasProjectPath:
-    def test_without_source_material_id_calls_project_path_and_lists_records(
-        self, tmp_path
-    ):
+    def test_without_source_material_id_uses_fresh_mining_path(self, tmp_path):
         svc = _service(tmp_path)
-        svc.generate_ideas_for_project = MagicMock(
-            return_value={
-                "generated": 2,
-                "skipped": 0,
-                "errors": 0,
-                "total_materials": 1,
-            }
-        )
-        svc.store.list_content_idea_records = MagicMock(
-            return_value=[
-                {"idea_id": "ci_a"},
-                {"idea_id": "ci_b"},
-                {"idea_id": "ci_c"},
-            ]
-        )
+        created = [{"idea_id": "ci_new_1"}, {"idea_id": "ci_new_2"}]
+        svc.generate_fresh_ideas_for_project = MagicMock(return_value=list(created))
 
         result = svc.mine_ideas(project_id="proj-1", max_ideas=5)
 
-        svc.generate_ideas_for_project.assert_called_once_with(project_id="proj-1")
-        assert result == [{"idea_id": "ci_a"}, {"idea_id": "ci_b"}, {"idea_id": "ci_c"}]
+        svc.generate_fresh_ideas_for_project.assert_called_once_with(
+            project_id="proj-1", max_ideas=5
+        )
+        assert result == created
+
+    def test_project_path_returns_empty_when_nothing_new(self, tmp_path):
+        svc = _service(tmp_path)
+        svc.generate_fresh_ideas_for_project = MagicMock(return_value=[])
+
+        result = svc.mine_ideas(project_id="proj-1", max_ideas=5)
+        assert result == []
 
 
 class TestMineIdeasCapAndClamp:
@@ -113,6 +107,23 @@ class TestMineIdeasDegracesGracefully:
         svc = _service(tmp_path)
         svc.generate_ideas_from_material = MagicMock(
             return_value={"ideas": [], "count": 0, "error": "LLM call failed"}
+        )
+
+        result = svc.mine_ideas(
+            project_id="proj-1", source_material_id="sm-1", max_ideas=5
+        )
+
+        assert result == []
+
+    def test_skipped_existing_ideas_are_not_returned_as_new(self, tmp_path):
+        svc = _service(tmp_path)
+        svc.generate_ideas_from_material = MagicMock(
+            return_value={
+                "ideas": [{"idea_id": "ci_existing"}],
+                "count": 1,
+                "skipped": True,
+                "reason": "Ideas already generated for this material",
+            }
         )
 
         result = svc.mine_ideas(

@@ -16,9 +16,10 @@ import os
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
+from starlette.concurrency import run_in_threadpool
 
 from dashboard.dependencies import get_secret_service
-from services.llm_provider_config import LLM_PROVIDERS, resolve_litellm_params
+from services.llm_provider_config import LLM_PROVIDERS, default_model_for, resolve_litellm_params
 
 router = APIRouter()
 
@@ -31,7 +32,7 @@ async def get_llm_config(
 ):
     providers: dict[str, Any] = {}
     for name, entry in LLM_PROVIDERS.items():
-        config = secret_service.get_provider_config(project_id, name)
+        config = await run_in_threadpool(secret_service.get_provider_config, project_id, name)
         per_project_key = str(config.get("api_key") or "")
         env_key = ""
         env_var = entry.get("env_key")
@@ -43,11 +44,13 @@ async def get_llm_config(
             "masked_api_key": secret_service.masked_suffix(per_project_key)
             if per_project_key
             else "",
-            "model": config.get("model") or entry["default_model"],
+            "model": config.get("model") or default_model_for(name),
         }
     return {
         "providers": providers,
-        "active_provider": secret_service.get_active_llm_provider(project_id),
+        "active_provider": await run_in_threadpool(
+            secret_service.get_active_llm_provider, project_id
+        ),
     }
 
 
@@ -61,7 +64,7 @@ async def set_active_llm_provider(
     provider = data.get("provider", "")
     if provider not in LLM_PROVIDERS:
         return {"success": False, "error": "Unknown provider"}
-    secret_service.set_active_llm_provider(project_id, provider)
+    await run_in_threadpool(secret_service.set_active_llm_provider, project_id, provider)
     return {"success": True}
 
 
@@ -75,7 +78,8 @@ async def save_llm_provider_config(
     if provider not in LLM_PROVIDERS:
         return {"success": False, "error": "Unknown provider"}
     data = await request.json()
-    secret_service.update_provider_config(
+    await run_in_threadpool(
+        secret_service.update_provider_config,
         project_id,
         provider,
         data,
@@ -92,13 +96,14 @@ async def test_llm_provider_connection(
 ):
     if provider not in LLM_PROVIDERS:
         return {"success": False, "error": "Unknown provider"}
-    api_key = secret_service.get_api_key(project_id, provider)
+    api_key = await run_in_threadpool(secret_service.get_api_key, project_id, provider)
     if not api_key:
         return {"success": False, "error": "No API key configured"}
-    config = secret_service.get_provider_config(project_id, provider)
-    model = config.get("model") or None
-    params = resolve_litellm_params(provider, model, api_key)
-    try:
+
+    def _test_connection():
+        config = secret_service.get_provider_config(project_id, provider)
+        model = config.get("model") or None
+        params = resolve_litellm_params(provider, model, api_key)
         import litellm
 
         litellm.completion(
@@ -107,6 +112,10 @@ async def test_llm_provider_connection(
             max_tokens=5,
             num_retries=1,
         )
+
+    try:
+        # litellm.completion is a blocking network call -- run off the loop.
+        await run_in_threadpool(_test_connection)
         return {"success": True, "message": "Connected"}
     except Exception as e:
         print(f"LLM provider {provider} connection test failed for {project_id}: {e}")

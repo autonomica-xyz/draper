@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import sqlite3
+import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -137,11 +138,32 @@ class SQLiteStore:
 
     @contextmanager
     def connect(self) -> Iterable[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path)
+        # timeout/busy_timeout BEFORE journal_mode so concurrent connects do not
+        # raise OperationalError: database is locked while flipping to WAL.
+        # Changing journal_mode takes an exclusive lock and some SQLite builds
+        # return SQLITE_BUSY immediately, so skip the PRAGMA once WAL is on.
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 30000")
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA busy_timeout = 5000")
+        mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+        mode = str(mode_row[0] if mode_row else "").lower()
+        if mode != "wal":
+            last_error = None
+            for attempt in range(8):
+                try:
+                    conn.execute("PRAGMA journal_mode = WAL")
+                    last_error = None
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc).lower():
+                        conn.close()
+                        raise
+                    last_error = exc
+                    time.sleep(0.05 * (attempt + 1))
+            if last_error is not None:
+                conn.close()
+                raise last_error
         try:
             yield conn
             conn.commit()
@@ -308,6 +330,7 @@ class SQLiteStore:
                     token_prefix TEXT NOT NULL,
                     is_admin INTEGER NOT NULL DEFAULT 0,
                     mcp_enabled INTEGER NOT NULL DEFAULT 0,
+                    mcp_scope TEXT NOT NULL DEFAULT 'full',
                     expires_at TEXT,
                     revoked_at TEXT,
                     created_at TEXT NOT NULL,
@@ -354,8 +377,76 @@ class SQLiteStore:
                 CREATE INDEX IF NOT EXISTS idx_system_events_project_ts
                     ON system_events(project_id, ts)
                     WHERE project_id IS NOT NULL;
+
+                CREATE TABLE IF NOT EXISTS reply_targets (
+                    target_id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    source TEXT NOT NULL DEFAULT 'manual',
+                    platform TEXT NOT NULL DEFAULT '',
+                    target_url TEXT NOT NULL DEFAULT '',
+                    target_post_id TEXT,
+                    author_handle TEXT,
+                    status TEXT NOT NULL DEFAULT 'new',
+                    score REAL,
+                    record_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_reply_targets_project_status
+                    ON reply_targets(project_id, status, created_at);
+
+                CREATE TABLE IF NOT EXISTS project_truth_locks (
+                    project_id TEXT PRIMARY KEY,
+                    record_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS reply_handoff_queue (
+                    handoff_id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    review_id TEXT,
+                    status TEXT NOT NULL DEFAULT 'ready',
+                    best_before TEXT,
+                    record_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_handoff_project_status
+                    ON reply_handoff_queue(project_id, status, best_before);
+
+                CREATE TABLE IF NOT EXISTS quote_angle_events (
+                    event_id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    angle TEXT NOT NULL,
+                    review_id TEXT,
+                    used_at TEXT NOT NULL,
+                    record_json TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_quote_angles_project_angle
+                    ON quote_angle_events(project_id, angle, used_at);
+
+                CREATE TABLE IF NOT EXISTS generation_gate_events (
+                    event_id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    passed INTEGER NOT NULL DEFAULT 0,
+                    record_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_gate_events_project_created
+                    ON generation_gate_events(project_id, created_at);
                 """
             )
+
+            # Phase: replies-as-growth-lever. Additive only: the reply_targets
+            # table backs imported/found reply targets (uploaded lists, X
+            # search). Replies themselves are review records (record_json),
+            # so no reviews-table change is required. Meta flag marks the
+            # migration applied for observability.
+            self._set_meta_on(conn, "schema_reply_targets_v1", "1")
 
             # Migrate pre-existing databases that lack the new review columns.
             self._migrate_review_columns(conn)
@@ -363,15 +454,111 @@ class SQLiteStore:
             # Phase 4 plan 04-04: jobs.failure_category column. Idempotent —
             # uses PRAGMA table_info to skip if already present (preserves
             # rollback compat for databases created before this plan).
-            columns = {
-                row["name"] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()
-            }
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
             if "failure_category" not in columns:
                 conn.execute("ALTER TABLE jobs ADD COLUMN failure_category TEXT")
 
+            # MCP ideas-scope: token-level tool surface (full|ideas).
+            token_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(access_tokens)").fetchall()
+            }
+            if "mcp_scope" not in token_columns:
+                conn.execute(
+                    "ALTER TABLE access_tokens ADD COLUMN mcp_scope TEXT NOT NULL DEFAULT 'full'"
+                )
+
+            # Phase 1 trust/safety: per-project truth locks live in their own
+            # table so older databases pick the registry up without rewriting
+            # project rows. CREATE TABLE IF NOT EXISTS above is the fresh-db
+            # path; this flag records that the migration ran.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS project_truth_locks (
+                    project_id TEXT PRIMARY KEY,
+                    record_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            self._set_meta_on(conn, "schema_truth_locks_v1", "1")
+
+            # Phase 2 growth engine: additive tables for quote-angle history,
+            # human-handoff reply cards, and generation gate pass-rate events.
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS reply_handoff_queue (
+                    handoff_id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    review_id TEXT,
+                    status TEXT NOT NULL DEFAULT 'ready',
+                    best_before TEXT,
+                    record_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_handoff_project_status
+                    ON reply_handoff_queue(project_id, status, best_before);
+                CREATE TABLE IF NOT EXISTS quote_angle_events (
+                    event_id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    angle TEXT NOT NULL,
+                    review_id TEXT,
+                    used_at TEXT NOT NULL,
+                    record_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_quote_angles_project_angle
+                    ON quote_angle_events(project_id, angle, used_at);
+                CREATE TABLE IF NOT EXISTS generation_gate_events (
+                    event_id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    passed INTEGER NOT NULL DEFAULT 0,
+                    record_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_gate_events_project_created
+                    ON generation_gate_events(project_id, created_at);
+                """
+            )
+            self._set_meta_on(conn, "schema_phase2_growth_v1", "1")
+
+            # Phase 3 closed-loop attribution + immutable fleet audit log.
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS funnel_metrics (
+                    metric_id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    collected_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_funnel_metrics_project_source
+                    ON funnel_metrics(project_id, source, collected_at);
+                CREATE TABLE IF NOT EXISTS workflow_audit_log (
+                    event_id TEXT PRIMARY KEY,
+                    ts TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    project_id TEXT,
+                    review_id TEXT,
+                    actor_type TEXT NOT NULL,
+                    actor_id TEXT,
+                    actor_name TEXT,
+                    actor_role TEXT,
+                    actor_scope TEXT,
+                    from_status TEXT,
+                    to_status TEXT,
+                    metadata_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE INDEX IF NOT EXISTS idx_audit_project_ts
+                    ON workflow_audit_log(project_id, ts);
+                CREATE INDEX IF NOT EXISTS idx_audit_review_ts
+                    ON workflow_audit_log(review_id, ts);
+                """
+            )
+            self._set_meta_on(conn, "schema_phase3_closed_loop_v1", "1")
+
     def _migrate_review_columns(self, conn: sqlite3.Connection) -> None:
         """Add feedback_history_json and scheduling_error columns if missing."""
-        if self.get_meta("schema_reviews_v2") == "1":
+        if self._get_meta_on(conn, "schema_reviews_v2") == "1":
             return
         try:
             conn.execute("ALTER TABLE reviews ADD COLUMN feedback_history_json TEXT")
@@ -390,24 +577,29 @@ class SQLiteStore:
             "CREATE INDEX IF NOT EXISTS idx_reviews_scheduling_error "
             "ON reviews(review_id) WHERE scheduling_error IS NOT NULL"
         )
-        self.set_meta("schema_reviews_v2", "1")
+        self._set_meta_on(conn, "schema_reviews_v2", "1")
+
+    def _get_meta_on(self, conn: sqlite3.Connection, key: str) -> Optional[str]:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def _set_meta_on(self, conn: sqlite3.Connection, key: str, value: str) -> None:
+        conn.execute(
+            """
+            INSERT INTO meta(key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (key, value, utc_now()),
+        )
 
     def get_meta(self, key: str) -> Optional[str]:
         with self.connect() as conn:
-            row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
-            return row["value"] if row else None
+            return self._get_meta_on(conn, key)
 
     def set_meta(self, key: str, value: str) -> None:
-        now = utc_now()
         with self.connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO meta(key, value, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-                """,
-                (key, value, now),
-            )
+            self._set_meta_on(conn, key, value)
 
     def import_legacy_files_once(self, report: Optional["MigrationReport"] = None) -> None:
         if report is None and self.get_meta("legacy_imported") == "1":
@@ -860,6 +1052,44 @@ class SQLiteStore:
         with self.connect() as conn:
             conn.execute("DELETE FROM current_state WHERE key = 'current_project_id'")
 
+    @staticmethod
+    def _mcp_current_project_key(token_id: str) -> str:
+        return f"mcp_current_project:{token_id}"
+
+    def set_mcp_current_project_id(self, token_id: str, project_id: str) -> None:
+        """Persist per-MCP-token current project (scoped principals)."""
+        if not token_id:
+            raise ValueError("token_id is required")
+        now = utc_now()
+        key = self._mcp_current_project_key(token_id)
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO current_state(key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, project_id, now),
+            )
+
+    def get_mcp_current_project_id(self, token_id: str) -> Optional[str]:
+        if not token_id:
+            return None
+        key = self._mcp_current_project_key(token_id)
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM current_state WHERE key = ?",
+                (key,),
+            ).fetchone()
+        return row["value"] if row and row["value"] else None
+
+    def clear_mcp_current_project(self, token_id: str) -> None:
+        if not token_id:
+            return
+        key = self._mcp_current_project_key(token_id)
+        with self.connect() as conn:
+            conn.execute("DELETE FROM current_state WHERE key = ?", (key,))
+
     def set_project_value(self, project_id: str, key: str, value: Any) -> None:
         now = utc_now()
         with self.connect() as conn:
@@ -872,6 +1102,31 @@ class SQLiteStore:
                     updated_at = excluded.updated_at
                 """,
                 (project_id, key, dumps(value), now),
+            )
+
+    def get_truth_locks(self, project_id: str) -> Dict[str, Any]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT record_json FROM project_truth_locks WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+        if not row:
+            return {}
+        loaded = loads(row["record_json"], {})
+        return loaded if isinstance(loaded, dict) else {}
+
+    def save_truth_locks(self, project_id: str, locks: Dict[str, Any]) -> None:
+        now = utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO project_truth_locks(project_id, record_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(project_id) DO UPDATE SET
+                    record_json = excluded.record_json,
+                    updated_at = excluded.updated_at
+                """,
+                (project_id, dumps(locks or {}), now),
             )
 
     def get_project_value(self, project_id: str, key: str, default: Any = None) -> Any:
@@ -1008,7 +1263,6 @@ class SQLiteStore:
             for row in rows
         ]
 
-
     # ------------------------------------------------------------------
     # Access-control persistence
     # ------------------------------------------------------------------
@@ -1024,20 +1278,24 @@ class SQLiteStore:
         *,
         is_admin: bool = False,
         mcp_enabled: bool = False,
+        mcp_scope: str = "full",
         expires_at: Optional[str] = None,
     ) -> Dict[str, Any]:
+        from services.access_control import normalize_mcp_scope
+
         now = utc_now()
         raw_token = f"draper_{secrets.token_urlsafe(32)}"
         token_id = new_id("tok_")
         project_roles = project_roles or {}
+        scope = normalize_mcp_scope(mcp_scope)
         with self.connect() as conn:
             conn.execute(
                 """
                 INSERT INTO access_tokens(
                     token_id, label, token_hash, token_prefix, is_admin,
-                    mcp_enabled, expires_at, revoked_at, created_at, updated_at
+                    mcp_enabled, mcp_scope, expires_at, revoked_at, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
                 """,
                 (
                     token_id,
@@ -1046,6 +1304,7 @@ class SQLiteStore:
                     raw_token[:16],
                     1 if is_admin else 0,
                     1 if mcp_enabled else 0,
+                    scope,
                     expires_at,
                     now,
                     now,
@@ -1152,6 +1411,7 @@ class SQLiteStore:
             "token_prefix": row["token_prefix"],
             "is_admin": bool(row["is_admin"]),
             "mcp_enabled": bool(row["mcp_enabled"]),
+            "mcp_scope": row["mcp_scope"] if "mcp_scope" in row.keys() else "full",
             "expires_at": row["expires_at"],
             "revoked_at": row["revoked_at"],
             "created_at": row["created_at"],
@@ -1207,6 +1467,12 @@ class SQLiteStore:
                 "scheduling_error": record.get("scheduling_error"),
             }
         )
+        post_data = normalized.get("post_data") or {}
+        if "rationale" not in normalized:
+            normalized["rationale"] = post_data.get("rationale") or ""
+        if "source_citations" not in normalized:
+            citations = post_data.get("source_citations")
+            normalized["source_citations"] = list(citations) if isinstance(citations, list) else []
         return normalized
 
     def save_review_record(self, record: Dict[str, Any], replace: bool = True) -> None:
@@ -1788,6 +2054,423 @@ class SQLiteStore:
         with self.connect() as conn:
             cur = conn.execute("DELETE FROM content_ideas WHERE idea_id = ?", (idea_id,))
             return cur.rowcount > 0
+
+    # -- Reply Targets CRUD --------------------------------------------------
+
+    def normalize_reply_target_record(
+        self,
+        record: Dict[str, Any],
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        target_id = record.get("target_id") or new_id("rt_")
+        resolved_project_id = project_id or record.get("project_id")
+        normalized = dict(record)
+        normalized.update(
+            {
+                "target_id": str(target_id),
+                "project_id": resolved_project_id,
+                "source": record.get("source", "manual"),
+                "platform": record.get("platform", ""),
+                "target_url": record.get("target_url") or record.get("reply_to_url") or "",
+                "target_post_id": record.get("target_post_id") or record.get("reply_to_post_id"),
+                "author_handle": record.get("author_handle") or record.get("reply_target_author"),
+                "status": record.get("status", "new"),
+                "score": record.get("score"),
+                "created_at": record.get("created_at") or utc_now(),
+                "updated_at": record.get("updated_at") or utc_now(),
+            }
+        )
+        return normalized
+
+    def save_reply_target_record(self, record: Dict[str, Any], replace: bool = True) -> None:
+        normalized = self.normalize_reply_target_record(record)
+        now = utc_now()
+        params = (
+            normalized["target_id"],
+            normalized.get("project_id"),
+            normalized.get("source", "manual"),
+            normalized.get("platform", ""),
+            normalized.get("target_url", ""),
+            normalized.get("target_post_id"),
+            normalized.get("author_handle"),
+            normalized.get("status", "new"),
+            normalized.get("score"),
+            dumps(normalized),
+            normalized.get("created_at") or now,
+            now,
+        )
+        with self.connect() as conn:
+            if replace:
+                conn.execute(
+                    """
+                    INSERT INTO reply_targets(
+                        target_id, project_id, source, platform, target_url,
+                        target_post_id, author_handle, status, score,
+                        record_json, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(target_id) DO UPDATE SET
+                        project_id = excluded.project_id,
+                        source = excluded.source,
+                        platform = excluded.platform,
+                        target_url = excluded.target_url,
+                        target_post_id = excluded.target_post_id,
+                        author_handle = excluded.author_handle,
+                        status = excluded.status,
+                        score = excluded.score,
+                        record_json = excluded.record_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    params,
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO reply_targets(
+                        target_id, project_id, source, platform, target_url,
+                        target_post_id, author_handle, status, score,
+                        record_json, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    params,
+                )
+
+    def get_reply_target_record(self, target_id: str) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT record_json FROM reply_targets WHERE target_id = ?",
+                (target_id,),
+            ).fetchone()
+        return loads(row["record_json"], {}) if row else None
+
+    def find_reply_target_by_url(
+        self, project_id: str, target_url: str
+    ) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT record_json FROM reply_targets WHERE project_id = ? AND target_url = ?",
+                (project_id, target_url),
+            ).fetchone()
+        return loads(row["record_json"], {}) if row else None
+
+    def list_reply_target_records(
+        self,
+        project_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses = []
+        params: List[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT record_json FROM reply_targets {where} ORDER BY created_at DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        with self.connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [loads(row["record_json"], {}) for row in rows]
+
+    def delete_reply_target_record(self, target_id: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM reply_targets WHERE target_id = ?", (target_id,))
+            return cur.rowcount > 0
+
+    # -- Phase 2: handoff queue, quote angles, gate events -------------------
+
+    def save_handoff_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        normalized = dict(record)
+        handoff_id = str(normalized.get("handoff_id") or new_id("ho_"))
+        now = utc_now()
+        normalized["handoff_id"] = handoff_id
+        normalized.setdefault("status", "ready")
+        normalized.setdefault("created_at", now)
+        normalized["updated_at"] = now
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO reply_handoff_queue(
+                    handoff_id, project_id, review_id, status, best_before,
+                    record_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(handoff_id) DO UPDATE SET
+                    project_id = excluded.project_id,
+                    review_id = excluded.review_id,
+                    status = excluded.status,
+                    best_before = excluded.best_before,
+                    record_json = excluded.record_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    handoff_id,
+                    normalized.get("project_id"),
+                    normalized.get("review_id"),
+                    normalized.get("status", "ready"),
+                    normalized.get("best_before"),
+                    dumps(normalized),
+                    normalized.get("created_at") or now,
+                    now,
+                ),
+            )
+        return normalized
+
+    def get_handoff_record(self, handoff_id: str) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT record_json FROM reply_handoff_queue WHERE handoff_id = ?",
+                (handoff_id,),
+            ).fetchone()
+        return loads(row["record_json"], {}) if row else None
+
+    def list_handoff_records(
+        self,
+        project_id: Optional[str] = None,
+        status: Optional[str] = None,
+        review_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses = []
+        params: List[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if review_id:
+            clauses.append("review_id = ?")
+            params.append(review_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT record_json FROM reply_handoff_queue {where} ORDER BY created_at DESC"
+        with self.connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [loads(row["record_json"], {}) for row in rows]
+
+    def save_quote_angle_event(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        normalized = dict(record)
+        event_id = str(normalized.get("event_id") or new_id("qa_"))
+        now = utc_now()
+        normalized["event_id"] = event_id
+        normalized.setdefault("used_at", now)
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO quote_angle_events(
+                    event_id, project_id, angle, review_id, used_at, record_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    normalized.get("project_id"),
+                    str(normalized.get("angle") or ""),
+                    normalized.get("review_id"),
+                    normalized.get("used_at") or now,
+                    dumps(normalized),
+                ),
+            )
+        return normalized
+
+    def list_quote_angle_events(
+        self,
+        project_id: Optional[str] = None,
+        angle: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses = []
+        params: List[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if angle:
+            clauses.append("angle = ?")
+            params.append(angle)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT record_json FROM quote_angle_events {where} ORDER BY used_at DESC"
+        with self.connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [loads(row["record_json"], {}) for row in rows]
+
+    def save_gate_event(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        normalized = dict(record)
+        event_id = str(normalized.get("event_id") or new_id("ge_"))
+        now = utc_now()
+        normalized["event_id"] = event_id
+        normalized.setdefault("created_at", now)
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO generation_gate_events(
+                    event_id, project_id, passed, record_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    normalized.get("project_id"),
+                    1 if normalized.get("passed") else 0,
+                    dumps(normalized),
+                    normalized.get("created_at") or now,
+                ),
+            )
+        return normalized
+
+    def list_gate_events(
+        self,
+        project_id: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses = []
+        params: List[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT record_json FROM generation_gate_events {where} ORDER BY created_at DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        with self.connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [loads(row["record_json"], {}) for row in rows]
+
+    def save_funnel_metric(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        normalized = dict(record)
+        metric_id = str(normalized.get("metric_id") or new_id("fm_"))
+        now = utc_now()
+        normalized["metric_id"] = metric_id
+        normalized.setdefault("collected_at", now)
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO funnel_metrics(
+                    metric_id, project_id, source, record_json, collected_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    metric_id,
+                    normalized.get("project_id"),
+                    normalized.get("source") or "",
+                    dumps(normalized),
+                    normalized.get("collected_at") or now,
+                ),
+            )
+        return normalized
+
+    def list_funnel_metrics(
+        self,
+        project_id: Optional[str] = None,
+        source: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses = []
+        params: List[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if source:
+            clauses.append("source = ?")
+            params.append(source)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT record_json FROM funnel_metrics {where} ORDER BY collected_at DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        with self.connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [loads(row["record_json"], {}) for row in rows]
+
+    def append_audit_event(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        """Insert-only audit write. Existing rows are never updated or deleted."""
+        normalized = dict(record)
+        event_id = str(normalized.get("event_id") or new_id("aud_"))
+        now = utc_now()
+        normalized["event_id"] = event_id
+        normalized.setdefault("ts", now)
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO workflow_audit_log(
+                    event_id, ts, action, project_id, review_id, actor_type,
+                    actor_id, actor_name, actor_role, actor_scope,
+                    from_status, to_status, metadata_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    normalized.get("ts") or now,
+                    normalized.get("action") or "",
+                    normalized.get("project_id"),
+                    normalized.get("review_id"),
+                    normalized.get("actor_type") or "human",
+                    normalized.get("actor_id") or "",
+                    normalized.get("actor_name") or "",
+                    normalized.get("actor_role") or "",
+                    normalized.get("actor_scope") or "",
+                    normalized.get("from_status") or "",
+                    normalized.get("to_status") or "",
+                    dumps(normalized.get("metadata") or {}),
+                ),
+            )
+        return normalized
+
+    def list_audit_events(
+        self,
+        project_id: Optional[str] = None,
+        review_id: Optional[str] = None,
+        action: Optional[str] = None,
+        limit: Optional[int] = 100,
+    ) -> List[Dict[str, Any]]:
+        clauses = []
+        params: List[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if review_id:
+            clauses.append("review_id = ?")
+            params.append(review_id)
+        if action:
+            clauses.append("action = ?")
+            params.append(action)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            "SELECT event_id, ts, action, project_id, review_id, actor_type, "
+            "actor_id, actor_name, actor_role, actor_scope, from_status, "
+            f"to_status, metadata_json FROM workflow_audit_log {where} "
+            "ORDER BY ts DESC"
+        )
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        with self.connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        events = []
+        for row in rows:
+            events.append(
+                {
+                    "event_id": row["event_id"],
+                    "ts": row["ts"],
+                    "action": row["action"],
+                    "project_id": row["project_id"],
+                    "review_id": row["review_id"],
+                    "actor_type": row["actor_type"],
+                    "actor_id": row["actor_id"],
+                    "actor_name": row["actor_name"],
+                    "actor_role": row["actor_role"],
+                    "actor_scope": row["actor_scope"],
+                    "from_status": row["from_status"],
+                    "to_status": row["to_status"],
+                    "metadata": loads(row["metadata_json"], {}),
+                }
+            )
+        return events
 
     def normalize_job_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
         payload = record.get("payload") or {}

@@ -44,6 +44,7 @@ class ReviewStatus(str, Enum):
     NEEDS_WORK = "needs_work"
     DECLINED = "declined"
     REJECTED = "rejected"
+    QUARANTINED = "quarantined"
 
 
 class ReviewAction(str, Enum):
@@ -61,6 +62,7 @@ class ReviewAction(str, Enum):
     SCHEDULE = "schedule"
     PUBLISH = "publish"
     ATTACH_MEDIA = "attach_media"
+    UNQUARANTINE = "unquarantine"
 
 
 VALID_TRANSITIONS: Dict[ReviewStatus, frozenset] = {
@@ -73,6 +75,7 @@ VALID_TRANSITIONS: Dict[ReviewStatus, frozenset] = {
     ReviewStatus.PUBLISHED: frozenset(),
     ReviewStatus.DECLINED: frozenset(),
     ReviewStatus.REJECTED: frozenset(),
+    ReviewStatus.QUARANTINED: frozenset({ReviewAction.UNQUARANTINE}),
 }
 
 

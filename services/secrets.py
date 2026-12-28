@@ -25,6 +25,7 @@ class ProjectSecretService:
         "deepseek": "DEEPSEEK_API_KEY",
         "minimax": "MINIMAX_API_KEY",
         "openrouter": "OPENROUTER_API_KEY",
+        "postiz": "POSTIZ_API_KEY",
     }
 
     def __init__(self, project_manager):

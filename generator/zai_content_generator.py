@@ -1,20 +1,32 @@
 #!/usr/bin/env python3
 """
 ZAI-Powered Content Generator for Draper Marketing Pipeline
-Uses ZAI's GLM-4.7 model (same as what powers this agent)
+Uses ZAI's GLM model (default: glm-5.3-flash, configurable via ZAI_MODEL)
 """
 
-import os
 import json
+import os
 import random
-import requests
+import sys
 from datetime import datetime, timezone
-from typing import List, Dict, Optional
 from pathlib import Path
+from typing import List, Dict, Optional
+
+import requests
+
+# Allow direct script execution from the repository root.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from services.llm_provider_config import (
+    DEFAULT_ZAI_API_BASE,
+    DEFAULT_ZAI_MODEL,
+    ZAI_API_BASE_ENV_VAR,
+    default_model_for,
+)
 
 
 class ZAIContentGenerator:
-    """Generates social media content using ZAI's GLM-4.7 model"""
+    """Generates social media content using ZAI's GLM model (ZAI_MODEL overridable)"""
 
     def __init__(self, strategies_path: str = None, project=None):
         if strategies_path is None:
@@ -36,14 +48,12 @@ class ZAIContentGenerator:
         if not self.api_key:
             raise ValueError("No ZAI API key found. Set ZAI_API_KEY environment variable.")
 
-        # ZAI/GLM API endpoints in priority order
-        self.api_endpoints = [
-            "https://open.bigmodel.cn/api/paas/v4",  # GLM official (most reliable)
-            "https://api.openai-sb.com/v1",
-            "https://api.zai.ai/v1",
-        ]
+        # Working z.ai OpenAI-compatible endpoint (ZAI_API_BASE overrides).
+        # Dead hosts such as api.zai.ai are intentionally not listed.
+        configured_base = os.getenv(ZAI_API_BASE_ENV_VAR, "").strip() or DEFAULT_ZAI_API_BASE
+        self.api_endpoints = [configured_base.rstrip("/")]
 
-        self.model = "glm-4.7"  # GLM-4.7 model
+        self.model = default_model_for("zai") or DEFAULT_ZAI_MODEL  # ZAI_MODEL env overridable
 
         self.content_pillars = [
             "radical_transparency",
@@ -327,7 +337,7 @@ class ZAIContentGenerator:
         hook_type: Optional[str] = None,
         topic: Optional[str] = None
     ) -> Dict:
-        """Generate a Twitter/X post using ZAI GLM-4.7
+        """Generate a Twitter/X post using ZAI GLM
 
         Args:
             pillar: Content pillar (radical_transparency, production_engineering, etc.)
@@ -419,7 +429,7 @@ Examples of good hooks for {hook_type}:
         content_type: str = "story_post",
         topic: Optional[str] = None
     ) -> Dict:
-        """Generate a LinkedIn post using ZAI GLM-4.7
+        """Generate a LinkedIn post using ZAI GLM
 
         Args:
             pillar: Content pillar
@@ -635,7 +645,7 @@ def main():
     """CLI for ZAI content generation"""
     import argparse
 
-    parser = argparse.ArgumentParser(description="Generate social media content using ZAI GLM-4.7")
+    parser = argparse.ArgumentParser(description="Generate social media content using ZAI GLM")
     parser.add_argument("--platform", choices=["twitter", "linkedin", "both"], help="Platform to generate for")
     parser.add_argument("--count", type=int, default=1, help="Number of posts to generate")
     parser.add_argument("--pillar", choices=[
@@ -648,7 +658,7 @@ def main():
 
     try:
         generator = ZAIContentGenerator()
-        print("🚀 Generating content using ZAI GLM-4.7...")
+        print(f"🚀 Generating content using ZAI model {generator.model}...")
         print("   (Same model that powers this agent)\n")
 
         # Generate posts

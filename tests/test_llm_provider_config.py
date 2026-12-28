@@ -16,8 +16,11 @@ class TestLLMProvidersRegistry:
     def test_registry_keys_are_exactly_the_four_providers(self):
         assert set(LLM_PROVIDERS.keys()) == {"zai", "deepseek", "minimax", "openrouter"}
 
-    def test_zai_default_model_is_glm_4_7(self):
-        assert LLM_PROVIDERS["zai"]["default_model"] == "glm-4.7"
+    def test_zai_default_model_is_glm_5_3_flash(self):
+        assert LLM_PROVIDERS["zai"]["default_model"] == "glm-5.3-flash"
+
+    def test_zai_declares_model_env_key(self):
+        assert LLM_PROVIDERS["zai"]["model_env_key"] == "ZAI_MODEL"
 
     def test_deepseek_default_model_is_deepseek_chat(self):
         assert LLM_PROVIDERS["deepseek"]["default_model"] == "deepseek-chat"
@@ -30,7 +33,7 @@ class TestLLMProvidersRegistry:
 
     def test_zai_uses_openai_prefix_and_api_base(self):
         assert LLM_PROVIDERS["zai"]["litellm_prefix"] == "openai/"
-        assert LLM_PROVIDERS["zai"]["api_base"] == "https://api.zai.ai/v1"
+        assert LLM_PROVIDERS["zai"]["api_base"] == "https://api.z.ai/api/paas/v4"
 
     def test_zai_env_key(self):
         assert LLM_PROVIDERS["zai"]["env_key"] == "ZAI_API_KEY"
@@ -54,7 +57,7 @@ class TestResolveLitellmParams:
         assert params == {
             "model": "openai/glm-4.7",
             "api_key": "key",
-            "api_base": "https://api.zai.ai/v1",
+            "api_base": "https://api.z.ai/api/paas/v4",
         }
 
     def test_deepseek_with_none_model_uses_default(self):
@@ -81,10 +84,16 @@ class TestResolveLitellmParams:
         }
         assert "api_base" not in params
 
-    def test_zai_with_none_model_uses_default(self):
+    def test_zai_with_none_model_uses_default(self, monkeypatch):
+        monkeypatch.delenv("ZAI_MODEL", raising=False)
+        params = resolve_litellm_params("zai", None, "key")
+        assert params["model"] == "openai/glm-5.3-flash"
+        assert params["api_base"] == "https://api.z.ai/api/paas/v4"
+
+    def test_zai_env_model_overrides_default(self, monkeypatch):
+        monkeypatch.setenv("ZAI_MODEL", "glm-4.7")
         params = resolve_litellm_params("zai", None, "key")
         assert params["model"] == "openai/glm-4.7"
-        assert params["api_base"] == "https://api.zai.ai/v1"
 
     def test_unknown_provider_raises_value_error(self):
         with pytest.raises(ValueError):

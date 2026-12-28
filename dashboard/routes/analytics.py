@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
+from starlette.concurrency import run_in_threadpool
 
 from dashboard.dependencies import (
     get_container,
@@ -38,39 +39,38 @@ async def api_pipeline_status(
     publishing_manager: Any = Depends(get_publishing_manager),
     job_queue: Any = Depends(get_job_queue),
 ):
-    project_id = request.query_params.get("project_id") or _default_project_id_for_request(
-        request
+    project_id = request.query_params.get("project_id") or (
+        await run_in_threadpool(_default_project_id_for_request, request)
     )
     principal = _request_principal(request)
 
     if project_id:
         _require_project_access(request, project_id, "viewer")
-        reviews = store.list_review_records(project_id=project_id)
         status_project_ids = [project_id]
     elif principal.is_scoped:
         principal.require_any_project_role("viewer")
         status_project_ids = principal.project_ids
-        reviews = []
-        for allowed_project_id in status_project_ids:
-            reviews.extend(
-                store.list_review_records(project_id=allowed_project_id)
-            )
     else:
         status_project_ids = None
-        reviews = None
 
-    if reviews is not None:
-        stats = {
-            "total": len(reviews),
-            "pending": sum(1 for r in reviews if r.get("status") == "pending_review"),
-            "approved": sum(1 for r in reviews if r.get("status") == "approved"),
-            "scheduled": sum(1 for r in reviews if r.get("status") == "scheduled"),
-            "rejected": sum(
-                1 for r in reviews if r.get("status") in {"rejected", "declined"}
-            ),
-        }
-    else:
-        stats = feedback_manager.get_stats()
+    def _load_stats():
+        if status_project_ids is not None:
+            reviews = []
+            for allowed_project_id in status_project_ids:
+                reviews.extend(store.list_review_records(project_id=allowed_project_id))
+            return {
+                "total": len(reviews),
+                "pending": sum(1 for r in reviews if r.get("status") == "pending_review"),
+                "approved": sum(1 for r in reviews if r.get("status") == "approved"),
+                "scheduled": sum(1 for r in reviews if r.get("status") == "scheduled"),
+                "rejected": sum(
+                    1 for r in reviews if r.get("status") in {"rejected", "declined"}
+                ),
+            }
+        return feedback_manager.get_stats()
+
+    # SQLite reads + stats aggregation run off the event loop.
+    stats = await run_in_threadpool(_load_stats)
 
     provider_health = {}
     for name, provider in publishing_manager.providers.items():
@@ -91,7 +91,8 @@ async def api_pipeline_status(
             "rejected": stats.get("rejected", 0),
         },
         "providers": provider_health,
-        "jobs": job_queue.stats(),
+        # job_queue.stats() is a SQLite aggregate -- run off the event loop.
+        "jobs": await run_in_threadpool(job_queue.stats),
     }
 
 
@@ -101,12 +102,12 @@ async def api_analytics(
     container: Any = Depends(get_container),
 ):
     platform = request.query_params.get("platform")
-    project_id = request.query_params.get("project_id") or _default_project_id_for_request(
-        request
+    project_id = request.query_params.get("project_id") or (
+        await run_in_threadpool(_default_project_id_for_request, request)
     )
     if project_id:
         _require_project_access(request, project_id, "viewer")
-    analytics_data = container.dashboard.get_analytics_data()
+    analytics_data = await run_in_threadpool(container.dashboard.get_analytics_data)
 
     if platform:
         platform_key = platform.lower()

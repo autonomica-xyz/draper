@@ -78,6 +78,8 @@ class TestToolRegistration:
             "approve_and_generate_from_idea",
             "delete_content_idea",
             "run_mining",
+            "mine_feedback_learning",
+            "trigger_idea_mining",
             "publish_content",
             "list_scheduled_posts",
             "get_analytics",
@@ -200,7 +202,7 @@ class TestApproveContentPublishResolution:
         calls, transition = self._fake_transition()
         monkeypatch.setattr(mcp_server.REVIEW_WORKFLOW, "transition", transition)
 
-        result = mcp_server.approve_content("review-1", publish=True)
+        result = mcp_server.approve_content("review-1", publish=True, use_next_slot=True)
 
         assert result["success"] is True
         assert result["scheduling"]["scheduled"] is True
@@ -221,7 +223,7 @@ class TestApproveContentPublishResolution:
         assert result["scheduling"]["skipped"] == "publish=false"
         assert [call[1] for call in calls] == [ReviewAction.APPROVE]
 
-    def test_approve_content_omitted_publish_uses_auto_schedule_false(self, monkeypatch):
+    def test_approve_content_omitted_publish_never_auto_schedules(self, monkeypatch):
         from data.review_models import ReviewAction
         from mcp_server import server as mcp_server
 
@@ -229,7 +231,7 @@ class TestApproveContentPublishResolution:
         monkeypatch.setattr(
             mcp_server.PROJECT_MANAGER,
             "get_project_secrets",
-            lambda _project_id: {"typefully": {"auto_schedule": False}},
+            lambda _project_id: {"typefully": {"auto_schedule": True}},
         )
         calls, transition = self._fake_transition()
         monkeypatch.setattr(mcp_server.REVIEW_WORKFLOW, "transition", transition)
@@ -240,25 +242,6 @@ class TestApproveContentPublishResolution:
         assert result["scheduling"]["scheduled"] is False
         assert result["scheduling"]["skipped"] == "publish=false"
         assert [call[1] for call in calls] == [ReviewAction.APPROVE]
-
-    def test_approve_content_omitted_publish_uses_auto_schedule_true(self, monkeypatch):
-        from data.review_models import ReviewAction
-        from mcp_server import server as mcp_server
-
-        self._patch_review_access(monkeypatch, mcp_server, project_id="proj-auto-true")
-        monkeypatch.setattr(
-            mcp_server.PROJECT_MANAGER,
-            "get_project_secrets",
-            lambda _project_id: {"typefully": {"auto_schedule": True}},
-        )
-        calls, transition = self._fake_transition()
-        monkeypatch.setattr(mcp_server.REVIEW_WORKFLOW, "transition", transition)
-
-        result = mcp_server.approve_content("review-4")
-
-        assert result["success"] is True
-        assert result["scheduling"]["scheduled"] is True
-        assert [call[1] for call in calls] == [ReviewAction.APPROVE, ReviewAction.SCHEDULE]
 
 
 # ---------------------------------------------------------------------------
@@ -334,6 +317,51 @@ class TestContentIdeaTools:
 
         with pytest.raises(ValueError, match="Content idea not found"):
             get_content_idea("ci_nonexistent")
+
+    def test_approve_and_generate_from_idea_passes_feedback_manager(self, monkeypatch):
+        """Regression: MCP must pass feedback_manager (not target_platforms=str).
+
+        Pre-fix the tool called approve_and_generate_content(target_platforms=...),
+        which TypeError'd and surfaced as 'Error executing tool approve_and_generate_from_idea'.
+        """
+        from mcp_server import server as mcp_server
+
+        created = mcp_server.add_content_idea(
+            title="MCP bridge regression idea",
+            hook="hook",
+            platforms=["twitter"],
+        )
+        idea_id = created["idea_id"]
+        captured = {}
+
+        def _fake_approve(*, idea_id, project_id, feedback_manager, target_platforms=None):
+            captured["idea_id"] = idea_id
+            captured["project_id"] = project_id
+            captured["feedback_manager"] = feedback_manager
+            captured["target_platforms"] = target_platforms
+            return {
+                "success": True,
+                "idea_id": idea_id,
+                "generated_platforms": ["twitter"],
+                "review_ids": ["review_fake"],
+                "errors": [],
+            }
+
+        monkeypatch.setattr(
+            mcp_server.IDEA_LAB, "approve_and_generate_content", _fake_approve
+        )
+        try:
+            result = mcp_server.approve_and_generate_from_idea(
+                idea_id=idea_id,
+                target_platforms=["twitter"],
+            )
+        finally:
+            mcp_server.delete_content_idea(idea_id)
+
+        assert result["success"] is True
+        assert captured["idea_id"] == idea_id
+        assert captured["feedback_manager"] is mcp_server.FEEDBACK_MANAGER
+        assert captured["target_platforms"] == ["twitter"]
 
 
 # ---------------------------------------------------------------------------

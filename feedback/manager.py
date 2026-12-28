@@ -79,6 +79,23 @@ class FeedbackManager:
             "created_at": datetime.now(timezone.utc).isoformat(),
             "feedback": None,
         }
+        if post_data.get("priority"):
+            record["priority"] = post_data.get("priority")
+        record["rationale"] = post_data.get("rationale") or record.get("rationale") or ""
+        citations = post_data.get("source_citations") or record.get("source_citations") or []
+        record["source_citations"] = list(citations) if isinstance(citations, list) else []
+
+        try:
+            from services.publish_safety import attach_safety_findings, evaluate_publish_safety
+
+            safety = evaluate_publish_safety(
+                record,
+                store=self.store,
+                verify_urls=False,
+            )
+            attach_safety_findings(record, safety)
+        except Exception:
+            pass
 
         self.store.save_review_record(record)
 

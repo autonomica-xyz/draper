@@ -153,15 +153,15 @@ class TestBehavioralEquivalence:
         assert isinstance(body["items"], list)
         assert body["total"] == len(body["items"])
 
-    def test_post_api_ideas_mining_trigger_returns_counts(
+    def test_post_api_ideas_mining_trigger_enqueues_generate_ideas_job(
         self, container, client, monkeypatch
     ):
         token = container.csrf.current_token()
 
-        captured = {}
+        called = {}
 
         def fake_enrich(project_id):
-            captured["enrich_project_id"] = project_id
+            called["enrich_project_id"] = project_id
             return {
                 "total": 1,
                 "enriched": 1,
@@ -170,19 +170,7 @@ class TestBehavioralEquivalence:
                 "skipped": 0,
             }
 
-        def fake_generate(project_id):
-            captured["generate_project_id"] = project_id
-            return {
-                "generated": 2,
-                "skipped": 0,
-                "errors": 0,
-                "total_materials": 1,
-            }
-
         monkeypatch.setattr(container.idea_lab, "enrich_all_pending", fake_enrich)
-        monkeypatch.setattr(
-            container.idea_lab, "generate_ideas_for_project", fake_generate
-        )
 
         resp = client.post(
             "/api/ideas/mining/trigger",
@@ -192,21 +180,15 @@ class TestBehavioralEquivalence:
         assert resp.status_code == 200
         body = resp.json()
         assert body["success"] is True
-        assert body["enrichment"] == {
-            "total": 1,
-            "enriched": 1,
-            "partial": 0,
-            "failed": 0,
-            "skipped": 0,
-        }
-        assert body["ideas"] == {
-            "generated": 2,
-            "skipped": 0,
-            "errors": 0,
-            "total_materials": 1,
-        }
-        assert captured["enrich_project_id"] == self.PROJECT_ID
-        assert captured["generate_project_id"] == self.PROJECT_ID
+        assert body["async"] is True
+        assert "job_id" in body
+        job = container.job_queue.get(body["job_id"])
+        assert job is not None
+        assert job["kind"] == "generate_ideas"
+        assert job["payload"]["project_id"] == self.PROJECT_ID
+        assert job["payload"]["enrich"] is True
+        # The route must not run enrichment inline (LLM/network work is queued).
+        assert "enrich_project_id" not in called
 
     def test_post_api_ideas_mining_trigger_requires_project_id(
         self, container, client
